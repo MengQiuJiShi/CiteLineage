@@ -221,3 +221,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# 本地论文、凭证、应用数据与分析产物
+*.pdf
+*.lnk
+.env.*
+!.env.example
+Results/
+Memory/
+Evidence输出/
+library.json
+desktop.json
+workspace.lock
+*.log

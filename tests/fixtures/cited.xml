@@ -1,0 +1,10 @@
+<article>
+  <front><article-meta>
+    <article-id pub-id-type="doi">10.0000/example-a</article-id>
+    <title-group><article-title>Example A</article-title></title-group>
+  </article-meta></front>
+  <body><sec sec-type="methods">
+    <title>Methods</title>
+    <p>We used a linear classifier.</p>
+  </sec></body>
+</article>

@@ -1,0 +1,22 @@
+<article>
+  <front><article-meta>
+    <article-id pub-id-type="doi">10.0000/example-b</article-id>
+    <title-group><article-title>Example B</article-title></title-group>
+  </article-meta></front>
+  <body>
+    <sec sec-type="methods">
+      <title>Methods</title>
+      <p>We reused the preprocessing pipeline from Example A <xref ref-type="bibr" rid="rA">1</xref>, but replaced the linear classifier with a convolutional classifier.</p>
+    </sec>
+    <sec>
+      <title>Discussion</title>
+      <p>Other groups used a different recording setup <xref ref-type="bibr" rid="rOther">2</xref>.</p>
+    </sec>
+  </body>
+  <back><ref-list>
+    <ref id="rA"><element-citation>
+      <article-title>Example A</article-title><pub-id pub-id-type="doi">10.0000/example-a</pub-id>
+    </element-citation></ref>
+    <ref id="rOther"><element-citation><article-title>Another example</article-title></element-citation></ref>
+  </ref-list></back>
+</article>
