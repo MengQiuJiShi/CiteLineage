@@ -132,7 +132,7 @@ class AcademicProviderTests(unittest.TestCase):
                     ]
                 }
                 return 200, {}, json.dumps(payload).encode("utf-8")
-            raise AssertionError("OpenAlex 已命中时不应继续回退")
+            return 404, {}, b""
 
         cfg = AccountConfig(email="user@campus.edu.cn", openalex_api_key="oa_secret_123")
         provider = AcademicProvider(cfg, transport=transport)
@@ -141,7 +141,8 @@ class AcademicProviderTests(unittest.TestCase):
             hits,
             [Record("Attention Is All You Need", "arxiv:1706.03762", "Vaswani et al.", "2017")],
         )
-        self.assertIn("mailto=user%40campus.edu.cn", calls[0])
+        self.assertTrue(any("mailto=user%40campus.edu.cn" in url for url in calls))
+        self.assertEqual(len(calls), 1)  # Exact title short-circuits secondary requests.
 
     def test_fallback_to_s2_and_arxiv_when_primary_unavailable(self):
         def transport(req: Request, timeout: float):

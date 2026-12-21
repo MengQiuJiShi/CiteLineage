@@ -390,7 +390,8 @@ def extract_reference_entries(pdf) -> list[str]:
     # 物理切分策略 A：方括号编号 [1]..[N]
     bracket_starters = [i for i, ln in enumerate(ref_lines) if re.match(r"^\[\d{1,3}\]\s*\S", ln["text"])]
     if len(bracket_starters) >= 2 or (
-        len(bracket_starters) == 1 and ref_lines[bracket_starters[0]]["text"].startswith("[1]")
+        len(bracket_starters) == 1
+        and (bracket_starters[0] == 0 or ref_lines[bracket_starters[0]]["text"].startswith("[1]"))
     ):
         joined_all = "\n".join(ln["text"] for ln in ref_lines)
         hits = list(re.finditer(r"(?:^|(?<=\s)|(?<=[.;]))\[(\d{1,3})\]\s*", joined_all))
@@ -400,7 +401,7 @@ def extract_reference_entries(pdf) -> list[str]:
             n = int(m.group(1))
             if not (1 <= n <= 600):
                 continue
-            if not marks and n <= 3:
+            if not marks and (n <= 3 or m.start() == 0):
                 marks.append((n, m.start(), m.end()))
                 last_n = n
             elif marks and 0 < n - last_n <= 15:
@@ -424,14 +425,14 @@ def extract_reference_entries(pdf) -> list[str]:
         n = int(m.group(1))
         if not (1 <= n <= 600):
             continue
-        if not dot_marks and n <= 3:
+        if not dot_marks and (n <= 3 or i == 0):
             dot_marks.append((i, n))
             last_n = n
         elif dot_marks and 0 < n - last_n <= 15:
             dot_marks.append((i, n))
             last_n = n
 
-    if len(dot_marks) >= 2 or (len(dot_marks) == 1 and dot_marks[0][1] == 1):
+    if len(dot_marks) >= 2 or (len(dot_marks) == 1 and (dot_marks[0][1] == 1 or dot_marks[0][0] == 0)):
         entries = []
         for idx, (line_idx, _n) in enumerate(dot_marks):
             end_line = dot_marks[idx + 1][0] if idx + 1 < len(dot_marks) else len(ref_lines)
@@ -587,7 +588,18 @@ def read_blocks(pdf):
                             span_groups[-1].append(sp)
 
                     for grp_idx, grp in enumerate(span_groups):
-                        line_txt = "".join(s["text"] for s in grp)
+                        parts = []
+                        for span in grp:
+                            value = span["text"]
+                            if (
+                                parts
+                                and span.get("flags", 0) & 1
+                                and re.fullmatch(r"\d{1,3}(?:[,–-]\d{1,3})*", value.strip())
+                                and re.search(r"(?:[.,;。；，]|[a-zA-Z]{4,})$", parts[-1].rstrip())
+                            ):
+                                value = "[" + value.strip() + "]"
+                            parts.append(value)
+                        line_txt = "".join(parts)
                         gx0 = min(float((s.get("bbox") or b_bbox)[0]) for s in grp)
                         gy0 = min(float((s.get("bbox") or b_bbox)[1]) for s in grp)
                         gx1 = max(float((s.get("bbox") or b_bbox)[2]) for s in grp)

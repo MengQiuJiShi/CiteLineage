@@ -72,6 +72,17 @@ def _read(db):
     }
     for a, b, card in db.execute("SELECT source,target,card FROM evidence_cards ORDER BY source,target,pos"):
         edges[a, b]["items"].append(json.loads(card))
+    for p in papers.values():
+        p["ignored_sources"] = []
+    for e in edges.values():
+        e.update(synthesis=[], synthesis_note="")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='edge_summaries'").fetchone():
+        for a, b, rows, note, digest in db.execute("SELECT * FROM edge_summaries"):
+            if sha256(encode(edges[a, b]["items"]).encode()).hexdigest() != digest:
+                continue
+            edges[a, b].update(synthesis=json.loads(rows), synthesis_note=note)
+        for key, ids in db.execute("SELECT * FROM ignored_sources"):
+            papers[key]["ignored_sources"] = json.loads(ids)
     return list(papers.values()), list(edges.values())
 
 
@@ -187,6 +198,32 @@ class Workspace:
             if not revision and self.legacy.exists() and not legacy_hash:
                 raise ValueError("旧库未迁移，请先加载文献库。")
             _write(db, papers, edges)
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS edge_summaries(source TEXT,target TEXT,rows_json TEXT,note TEXT,digest TEXT,PRIMARY KEY(source,target),FOREIGN KEY(source,target) REFERENCES edges ON DELETE CASCADE)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS ignored_sources(paper TEXT PRIMARY KEY REFERENCES papers ON DELETE CASCADE, ids TEXT)"
+            )
+            db.execute("DELETE FROM edge_summaries")
+            db.execute("DELETE FROM ignored_sources")
+            db.executemany(
+                "INSERT INTO edge_summaries VALUES(?,?,?,?,?)",
+                [
+                    (
+                        e.source,
+                        e.target,
+                        encode(e.synthesis),
+                        e.synthesis_note,
+                        sha256(encode(e.items).encode()).hexdigest(),
+                    )
+                    for e in edges
+                    if e.synthesis or e.synthesis_note
+                ],
+            )
+            db.executemany(
+                "INSERT INTO ignored_sources VALUES(?,?)",
+                [(k, encode(p.ignored_sources)) for k, p in papers.items() if p.ignored_sources],
+            )
             if not revision:
                 if legacy_hash and sha256(self.legacy.read_bytes()).hexdigest() != legacy_hash:
                     raise ValueError("迁移过程中旧库发生变化，已取消。")
@@ -204,7 +241,16 @@ class Workspace:
                     restored = _read(db)
                     if restored != (
                         [vars(p) for p in papers.values()],
-                        [dict(source=e.source, target=e.target, items=e.items) for e in edges],
+                        [
+                            dict(
+                                source=e.source,
+                                target=e.target,
+                                items=e.items,
+                                synthesis=e.synthesis,
+                                synthesis_note=e.synthesis_note,
+                            )
+                            for e in edges
+                        ],
                     ):
                         raise ValueError("旧库与 SQLite 回读结果不一致，已回滚。")
             db.execute("UPDATE workspace SET revision=revision+1")

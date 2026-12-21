@@ -237,3 +237,5 @@ workspace.lock
 
 *.sqlite3
 *.sqlite3-*
+Tasks/
+Downloads/

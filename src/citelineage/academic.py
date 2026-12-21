@@ -20,6 +20,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from .config import AccountConfig, load_account_config
 from .fulltext import matching_key
 from .search import Record, SearchError
+from .tasks import check_stop, submit
 
 Transport = Callable[[Request, float], tuple[int, dict[str, str], bytes]]
 
@@ -256,6 +257,7 @@ class AcademicProvider:
                 self._next_crossref = monotonic() + 0.65
         if monotonic() < self._backoff.get(host, 0):
             raise SearchError("检索源正在限流，稍后重试。")
+        check_stop()
         req_headers = {"User-Agent": self.config.user_agent(), "Accept": "*/*"}
         if headers:
             req_headers.update(headers)
@@ -1008,11 +1010,64 @@ class AcademicProvider:
         groups = [primary]
         if not any(matching_key(w.record.title) == target for w in primary):
             with ThreadPoolExecutor(max_workers=2) as pool:
-                results = list(pool.map(fetch, (self.search_s2_works, self.search_arxiv)))
+                futures = [submit(pool, fetch, fn) for fn in (self.search_s2_works, self.search_arxiv)]
+                results = [f.result() for f in futures]
             if error and all(exc for _, exc in results):
                 raise error
             groups.extend(works for works, _ in results)
+        if len(target.split()) >= 4 and not any(
+            matching_key(w.record.title) == target for group in groups for w in group
+        ):
+            phrase = text.replace('"', " ").strip()
+            params = self._openalex_params({"filter": f'title.search:"{phrase}"', "per-page": 10})
+            try:
+                data = self._request_json("https://api.openalex.org/works?" + params)
+                for row in (data or {}).get("results", []):
+                    hit = self._parse_openalex_work(row) if isinstance(row, dict) else None
+                    if hit and matching_key(hit.record.title) == matching_key(text):
+                        groups.insert(0, [hit])
+            except SearchError:
+                pass
         return merge_search_results(groups, text, limit)
+
+    def citations(self, seed: Record, *, limit: int = 20) -> list[Record]:
+        """Papers citing seed. Never infer downstream edges from title similarity."""
+        limit = max(1, min(limit, 100))
+        meta = self.resolve_work(seed)
+        error = None
+        if meta.openalex_id:
+            params = self._openalex_params({"filter": "cites:" + meta.openalex_id, "per-page": limit})
+            try:
+                data = self._request_json("https://api.openalex.org/works?" + params)
+                rows = (data or {}).get("results", [])
+                works = [self._parse_openalex_work(r) for r in rows if isinstance(r, dict)]
+                if any(works):
+                    return [w.record for w in works if w][:limit]
+            except SearchError as exc:
+                error = exc
+        sid = meta.s2_id or next(
+            (p + v for p, v in (("DOI:", meta.doi), ("ARXIV:", meta.arxiv_id), ("PMID:", meta.pmid)) if v), ""
+        )
+        if sid:
+            params = urlencode({"fields": "title,authors,year,externalIds", "limit": limit})
+            data = self._request_json(
+                "https://api.semanticscholar.org/graph/v1/paper/"
+                + quote(sid, safe=":")
+                + "/citations?"
+                + params,
+                headers=self._s2_headers(),
+                allow_404=True,
+            )
+            rows = (data or {}).get("data", [])
+            works = [
+                self._parse_s2_work(r["citingPaper"])
+                for r in rows
+                if isinstance(r, dict) and isinstance(r.get("citingPaper"), dict)
+            ]
+            return [w.record for w in works if w][:limit]
+        if error:
+            raise error
+        return []
 
     def references(self, seed: Record, *, limit: int = 20) -> list[Record]:
         meta = self.resolve_work(seed)

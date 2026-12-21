@@ -31,6 +31,7 @@ from .academic import (
 from .config import AccountConfig, load_account_config
 from .fulltext import clean_text, matching_key, read_paper
 from .search import Record, SearchError
+from .tasks import check_stop
 
 MAX_PDF_BYTES = 80 * 1024 * 1024
 _MUPDF_LOCK = threading.RLock()
@@ -423,6 +424,7 @@ class PaperDownloader:
             ):
                 return DownloadResult(cached, "本地缓存")
         for source, url, extra_headers in candidates:
+            check_stop()
             if progress:
                 progress(f"正在尝试从 {source} 下载全文 PDF…")
             headers = {"User-Agent": self.config.user_agent()}
@@ -476,7 +478,7 @@ class PaperDownloader:
             return DownloadResult(final_path, source)
 
         if mismatch:
-            raise DownloadError("候选 PDF 首页题名或编号无法核实，已跳过，未绑定到文献库。")
+            raise DownloadError("候选 PDF 首页标题不符或无法核实题名与编号，已跳过，未绑定到文献库。")
         if network_failed and not auth_failed:
             raise DownloadError("连接全文服务器失败，请检查网络连接或在设置中配置 HTTP/HTTPS 代理。")
         raise DownloadError(

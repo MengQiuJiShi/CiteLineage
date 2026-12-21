@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QPainter, QTextCharFormat, QTextLayout, QTextO
 from PySide6.QtWidgets import QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from ..fulltext import mentions_paper
+from ..lineage import QUESTIONS, candidate, headline
 from .graph import authors, relation
 from .style import GRAY, GREEN, INK, MINT, box, button, font, icon, label, line
 
@@ -126,6 +127,7 @@ def tag(text):
 
 
 class Inspector(QWidget):
+    lineage = Signal(str, str)
     dismissed = Signal()
     select = Signal(tuple)
     openReading = Signal(object, object, object)
@@ -137,6 +139,7 @@ class Inspector(QWidget):
     downloadPaper = Signal(str)
     promoteReference = Signal(str, int)
     batchAnalyze = Signal(str)
+    downstream_enabled = False
     discovery_enabled = False
     download_enabled = False
 
@@ -201,6 +204,11 @@ class Inspector(QWidget):
         elif self.paper:
             self.focusPaper.emit(self.paper.id)
 
+    def lineage_button(self, target, source=""):
+        view = button("查看技术脉络与证据", style="outline", color=GREEN)
+        view.clicked.connect(lambda: self.lineage.emit(target, source))
+        self.add(view, 14)
+
     def show_edge(self, library, edge, index=0):
         self.paper = None
         self.edge = edge
@@ -259,6 +267,15 @@ class Inspector(QWidget):
         self.add(
             label(f"A · {self.source.content_label}    B · {self.target.content_label}", 14, True, GREEN), 12
         )
+        available = self.source.has_fulltext and self.target.has_fulltext
+        row = headline(edge) if available else None
+        if row:
+            title = QUESTIONS[row["kind"]] + ("  ·  推断" if row["inferred"] else "")
+            self.add(label(title, 15, True, GREEN, True), 5)
+            self.add(label(row["text"], 15, wrap=True), 10)
+        if edge.synthesis_note:
+            self.add(label(edge.synthesis_note, 14, color=GRAY, wrap=True), 8)
+        self.lineage_button(edge.target, edge.source)
         self.expand.setToolTip("查看引用材料")
         if self.item["claims"] and not (self.source.has_fulltext and self.target.has_fulltext):
             self.add(label("历史结果缺少正文支持，请补齐正文后重新分析。", wrap=True), 12)
@@ -271,6 +288,16 @@ class Inspector(QWidget):
             self.add(heading("引用原文", "book"), 12)
             self.add(label(p["section"], 14, True, GRAY, True), 7)
             self.add(Quote(p["text"], p.get("citation_marker", "")), 14)
+            match = candidate(self.source, self.item) if available else None
+            if match:
+                self.add(label("A 的候选段落  ·  仅按用词匹配，待核实", 14, True, GREEN, True), 6)
+                self.add(
+                    label(match["quote"][:220] + ("…" if len(match["quote"]) > 220 else ""), 14, wrap=True), 8
+                )
+                preview = button("并排查看候选段落与引文", style="outline")
+                sample = {**self.item, "claims": [{"evidence": [match]}], "candidate": True}
+                preview.clicked.connect(lambda: self.openReading.emit(self.source, self.target, sample))
+                self.add(preview, 12)
             if not self.source.has_fulltext:
                 self.add(
                     label(
@@ -423,6 +450,8 @@ class Inspector(QWidget):
         self.add(label(paper.title, 20, True, wrap=True), 9)
         meta_line = "   ·   ".join(filter(None, [authors(paper), paper.external_id]))
         self.add(label(meta_line, color=GRAY, wrap=True), 18)
+        if any(e.target == paper.id for e in library.edges):
+            self.lineage_button(paper.id)
         if not paper.has_fulltext:
             if self.download_enabled:
                 dl = button(
@@ -445,11 +474,16 @@ class Inspector(QWidget):
             if upstream and (self.discovery_enabled or bool(paper.references)):
                 more = button(
                     "在线查找",
-                    tip="配置密钥后，DeepSeek 校准题录、选择检索工具并结合引文和摘要筛选。无密钥时使用本地规则。",
+                    tip="可手动筛选、核对候选和恢复下载。勾选 AI 后可用 DeepSeek 辅助检索。",
                     style="link",
                 )
                 more.setEnabled(not self.busy)
                 more.clicked.connect(lambda: self.discover.emit("references", paper.id))
+                group.layout().addWidget(more)
+            if not upstream and self.downstream_enabled:
+                more = button("查下游", tip="查找引用本文的后续论文", style="link")
+                more.setEnabled(not self.busy)
+                more.clicked.connect(lambda: self.discover.emit("citations", paper.id))
                 group.layout().addWidget(more)
             self.add(group, 10)
             if upstream and edges:
@@ -468,13 +502,17 @@ class Inspector(QWidget):
             if upstream and self.download_enabled and paper.references:
                 self.add(
                     label(
-                        "在线查找会使用已配置的 DeepSeek 识别、筛选，必要时额外调用一次补查。",
+                        "自动获取会用已配置的 DeepSeek 筛选，缺全文时递补。自选范围和断点续传请用“在线查找”。",
                         13,
                         color=GRAY,
                         wrap=True,
                     ),
                     8,
                 )
+                auto = button("自动获取全文 · 最多 15 篇", style="outline", color=GREEN)
+                auto.setEnabled(not self.busy)
+                auto.clicked.connect(lambda: self.discover.emit("fulltexts", paper.id))
+                self.add(auto, 8)
                 quick = button(
                     "快速查找 3 篇 · 不调用模型",
                     tip="优先查找有正文引文和直接编号的文献。其余保留在引用库，不调用大模型。",

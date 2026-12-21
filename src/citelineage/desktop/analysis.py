@@ -5,15 +5,19 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..client import ChatClient, InvalidReply
+from ..lineage import claims_by_id, related, synthesize
 from ..pdf_compare import Compare, TargetMismatch
 from ..pdf_reader import Reader, encode
 from ..pdf_verify import Verify
+from ..tasks import Cancelled
 from .library import review_reason
 
 DETAILS = """
 markers 标明 B 的各段落中哪条参考文献指向 A。只讨论该文献在当前引用位置的作用。
 每项 claim 还须提供三个字段。basis 用中文解释 A 和 B 的引文如何共同支持 statement，
 attribution 取“明确陈述”或“结合原文推断”，limit 说明现有证据无法确认什么，无局限时填空字符串。
+优先寻找具体技术对象、A 的局限、B 保留与替换的步骤、作者说明的动机及实验条件和结果。
+若有原文支持，给每个关键事实单独的论断并附相关上下文原句。没有证据时禁止补全因果链。
 quote 须逐字摘取，保留目标引用标记。多篇合引中若无法将贡献归于 A，请说明缺少的依据。
 """
 
@@ -84,6 +88,15 @@ def _analyze(source, target, items, key: str, memory_dir: Path, progress: Callab
                     "title_B": target.title,
                 }
             )
+            if not expand:
+                present = {p["id"] for p in task["B"]}
+                pool = [p for p in citing if p["id"] not in present and len(p["text"]) <= 2400]
+                extra = related(pool, " ".join(p["text"] for p in batch), 5)
+                if extra:
+                    task["related_B"] = extra
+                    task["task"] += (
+                        " related_B 仅为用词相近的远处候选段落。仅当能明确关联同一技术对象时，才可作为补充引文，不可取代目标段。"
+                    )
             task["task"] += DETAILS
             return api([*messages[:-1], {"role": "user", "content": encode(task)}])
 
@@ -145,3 +158,15 @@ def _analyze(source, target, items, key: str, memory_dir: Path, progress: Callab
                 ref["section"] = sections[ref["id"]]
         results.append({"paragraph": paragraph, "claims": row["claims"], "reason": row["reason"]})
     return results
+
+
+def summarize(items, key, progress):
+    if not claims_by_id(items):
+        return [], ""
+    try:
+        rows = synthesize(items, ChatClient(key), progress)
+    except Cancelled:
+        raise
+    except Exception as exc:
+        return [], f"综合分析未完成（{type(exc).__name__}），已保留逐处核验结果。"
+    return rows, "" if rows else "没有综合结论通过复核，仅展示逐处核验结果。"

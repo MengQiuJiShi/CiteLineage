@@ -19,6 +19,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QToolTip, QWidget
 
+from ..lineage import headline
 from .style import GRAY, GREEN, INK, MINT, PAPER, font
 
 
@@ -236,7 +237,7 @@ class CitationMap(QWidget):
         if saved_positions:
             restored = 0
             for key, coords in saved_positions.items():
-                if key in self.papers and isinstance(coords, (list, tuple)) and len(coords) == 2:
+                if key in self.papers and isinstance(coords, list | tuple) and len(coords) == 2:
                     self.positions[key] = QPointF(float(coords[0]), float(coords[1]))
                     restored += 1
             self._normalize_scene_bounds(preserve_origin=(restored == len(self.papers)))
@@ -605,6 +606,9 @@ class CitationMap(QWidget):
                 if edge:
                     verb = "被" if edge.located else "待核对 · 可能被"
                     tip = f"{self.papers[target[0]].title}\n{verb} {self.papers[target[1]].title} 引用"
+                    if all(self.papers[k].has_fulltext for k in target) and (row := headline(edge)):
+                        status = "（推断）" if row["inferred"] else ""
+                        tip += f"\n{row['kind']}{status} · {row['text'][:120]}"
             self.setToolTip(tip)
             self.update()
 

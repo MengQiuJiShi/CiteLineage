@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Literal, Protocol
 
-Mode = Literal["search", "references"]
+Mode = Literal["search", "references", "citations"]
 
 
 @dataclass(frozen=True)
@@ -51,11 +51,13 @@ def lookup(provider: SearchProvider, mode: Mode, query: str | Record, *, limit: 
         if not isinstance(query, str) or not query.strip():
             raise ValueError("请输入检索词")
         query = query.strip()
-    elif mode != "references" or not isinstance(query, Record):
+    elif mode not in ("references", "citations") or not isinstance(query, Record):
         raise ValueError("查参考文献需要一条种子题录")
     try:
         if mode == "search":
             rows = provider.search(query, limit=limit)
+        elif mode == "citations":
+            rows = provider.citations(query, limit=limit)
         else:
             rows = provider.references(query, limit=limit)
         records = {}
