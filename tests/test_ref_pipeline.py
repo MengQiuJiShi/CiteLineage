@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
+from unittest.mock import patch
 from urllib.request import Request
 
 import pymupdf
@@ -497,9 +498,11 @@ class EndToEndDesktopReferencePipelineTests(unittest.TestCase):
             win.create_saved_map("核心架构测试图", seed_id, [seed_id])
 
             # 触发查参考文献：自动下载主文 PDF -> 读取末尾 20 条 References -> 精选前 15 篇上图 + 5 篇进缓存库
-            win.extract_paper_references(seed_id, top_k=15)
+            # A missing temporary .env otherwise falls back to the developer's real keys.
+            with patch("citelineage.desktop.app.load_env_values", return_value={}):
+                win.extract_paper_references(seed_id, top_k=15)
             self.assertIsNotNone(win.worker)
-            win.worker.wait(5000)
+            self.assertTrue(win.worker.wait(30000), "Reference worker timed out")
             self.app.processEvents()
 
             # 地图上应恰好为 1 篇核心主论文 + 15 篇精选参考文献 = 16 个节点
@@ -521,7 +524,7 @@ class EndToEndDesktopReferencePipelineTests(unittest.TestCase):
             # 测试从右侧缓存引用库点击 "+ 上图" 将第 1 号参考文献补入地图
             win.promote_cached_reference(seed_id, 1)
             self.assertIsNotNone(win.worker)
-            win.worker.wait(5000)
+            self.assertTrue(win.worker.wait(30000), "Reference worker timed out")
             self.app.processEvents()
 
             self.assertEqual(len(win.graph.papers), 17)
