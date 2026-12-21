@@ -2,14 +2,14 @@
 
 import json
 import sys
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 from time import time_ns
+from urllib.parse import quote
 
-from PySide6.QtCore import QLockFile, QSize, QStandardPaths, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QLockFile, QSize, QStandardPaths, Qt, QThread, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -31,13 +31,11 @@ from ..provider import create_provider
 from ..ref_extractor import (
     DEFAULT_TOP_K,
     ParsedReference,
-    parse_paper_references,
-    resolve_references_batch,
     resolve_single_reference,
-    select_significant_references,
-    skim_and_filter_accessible_references,
 )
+from ..reference_pipeline import Options, run_references
 from ..search import Mode, SearchProvider, lookup
+from ..tasks import Cancelled, Journal, check_stop
 from .analysis import analyze
 from .discovery import choose_records
 from .graph import CitationMap, MapPreset, authors
@@ -45,8 +43,10 @@ from .inspector import Inspector
 from .library import Library
 from .new_map import NewMapChoice, choose_new_map
 from .reading import ReadingDialog
+from .reference_picker import ReferencePicker, configure, edit_record
 from .settings import edit_env_settings
 from .style import GRAY, GREEN, INK, STYLE, box, button, font, icon, label, line
+from .task_dialog import Task, TaskDialog
 
 
 def _clean_saved_maps(raw_maps, valid_papers: dict) -> list[dict]:
@@ -79,10 +79,10 @@ def _clean_saved_maps(raw_maps, valid_papers: dict) -> list[dict]:
             k: [float(v[0]), float(v[1])]
             for k, v in raw_pos.items()
             if k in papers
-            and isinstance(v, (list, tuple))
+            and isinstance(v, list | tuple)
             and len(v) == 2
-            and isinstance(v[0], (int, float))
-            and isinstance(v[1], (int, float))
+            and isinstance(v[0], int | float)
+            and isinstance(v[1], int | float)
         }
         raw_sel = entry.get("selection") if isinstance(entry.get("selection"), list) else []
         selection = [k for k in raw_sel if isinstance(k, str) and k in papers][:2]
@@ -98,26 +98,6 @@ def _clean_saved_maps(raw_maps, valid_papers: dict) -> list[dict]:
             }
         )
     return cleaned
-
-
-class Task(QThread):
-    """耗时任务不访问界面，统一通过信号传递进度并在主线程处理结果。"""
-
-    progress = Signal(str)
-
-    def __init__(self, work, parent):
-        super().__init__(parent)
-        self.work = work
-        self.error = ""
-        self.result = None
-
-    def run(self):
-        try:
-            self.result = self.work(self.progress.emit)
-        except Exception as error:
-            self.error = str(error) or type(error).__name__
-        finally:
-            self.work = None
 
 
 class Window(QMainWindow):
@@ -167,6 +147,7 @@ class Window(QMainWindow):
         self.mode = "graph"
         self.filter = "all"
         self.worker = None
+        self.task_dialog = TaskDialog(self)
         self.setAcceptDrops(True)
         self.setWindowTitle("CiteLineage")
         self.setWindowIcon(icon("logo", GREEN, 48))
@@ -183,6 +164,7 @@ class Window(QMainWindow):
         row.addWidget(self.build_center(), 1)
         self.panel = Inspector()
         self.panel.discovery_enabled = self.provider is not None
+        self.panel.downstream_enabled = callable(getattr(self.provider, "citations", None))
         self.panel.download_enabled = self.downloader is not None
         self.panel.discover.connect(self.discover)
         self.panel.downloadPaper.connect(self.download_paper)
@@ -199,6 +181,8 @@ class Window(QMainWindow):
         self.set_panel_width()
         self.message = label("", 13, True, "#226255")
         self.message.setStyleSheet("background:#e3f5ed;padding:7px 20px;color:#165c50;")
+        self.message.setWordWrap(True)
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
         self.message.hide()
         shell.addWidget(self.message)
         self.clear_msg = QTimer(self)
@@ -210,6 +194,8 @@ class Window(QMainWindow):
         QShortcut(QKeySequence("Esc"), self, activated=self.escape)
         self.rebuild()
         self.restore_start()
+        if self.pending_jobs():
+            self.notify("有未完成的任务，点击「任务」继续。", 0)
 
     def build_header(self):
         head, row = box(gap=9, margins=(18, 0, 18, 0), name="header")
@@ -307,6 +293,9 @@ class Window(QMainWindow):
         self.all_papers = button("显示全部", style="link")
         self.all_papers.clicked.connect(self.reset_view)
         row.addWidget(self.all_papers)
+        self.tasks_btn = button("任务", tip="查看进度、继续任务或重试失败项")
+        self.tasks_btn.clicked.connect(self.show_tasks)
+        row.addWidget(self.tasks_btn)
         self.funnel = button(symbol="filter", tip="筛选文献", size=19)
         self.funnel.clicked.connect(self.filter_menu)
         row.addWidget(self.funnel)
@@ -315,6 +304,8 @@ class Window(QMainWindow):
         self.stack = QStackedWidget()
         column.addWidget(self.stack, 1)
         self.graph = CitationMap(self.preset)
+        self.graph.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.graph.customContextMenuRequested.connect(self.graph_menu)
         self.graph.show_names = self.prefs.get("show_names", True)
         self.graph.nodeClicked.connect(lambda key: self.select((key,)))
         self.graph.edgeClicked.connect(lambda a, b: self.select((a, b)))
@@ -322,6 +313,8 @@ class Window(QMainWindow):
         self.graph.positionsEdited.connect(self._persist_layout)
         self.stack.addWidget(self.graph)
         self.listing = QListWidget()
+        self.listing.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.listing.customContextMenuRequested.connect(self.list_menu)
         self.listing.setWordWrap(True)
         self.listing.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.listing.itemClicked.connect(self.activate_item)
@@ -385,8 +378,10 @@ class Window(QMainWindow):
             self.save_prefs()
         self.graph.arrange()
 
-    def _register_in_active_map(self, paper_ids: list[str], *, reset_positions: bool = True):
-        current = self._current_map()
+    def _register_in_active_map(self, paper_ids: list[str], *, reset_positions: bool = True, map_id=None):
+        if map_id is None:
+            map_id = getattr(self, "completion_map", self.active_map)
+        current = next((m for m in self.maps if m["id"] == map_id), None)
         if current is None:
             if reset_positions:
                 self.prefs.pop("global_positions", None)
@@ -401,9 +396,32 @@ class Window(QMainWindow):
         if changed:
             self.save_prefs()
 
+    def register_references(self, origin, seed, ids):
+        # Only replace nodes added by this seed on this map. Never remove a shared paper.
+        current = next((m for m in self.maps if m["id"] == origin), None)
+        if current is not None:
+            history = self.prefs.setdefault("reference_groups", {}).setdefault(origin, {})
+            previous = set(history.get(seed, []))
+            owned = {k for group in history.values() for k in group}
+            manual = set(current["papers"]) - owned
+            history[seed] = [k for k in ids if k not in manual]
+            keep = {current["seed"], seed, *self.favorites, *history}
+            keep.update(k for group in history.values() for k in group)
+            for k in previous - keep:
+                if k in current["papers"]:
+                    current["papers"].remove(k)
+                    current["positions"].pop(k, None)
+            self.save_prefs()
+        self._register_in_active_map([seed, *ids], map_id=origin)
+
     def _replace_paper_id_in_maps(self, old_id: str, new_id: str):
         if old_id == new_id:
             return
+        for groups in self.prefs.get("reference_groups", {}).values():
+            if old_id in groups:
+                groups.setdefault(new_id, []).extend(groups.pop(old_id))
+            for seed, members in groups.items():
+                groups[seed] = [new_id if k == old_id else k for k in members]
         for entry in self.maps:
             if entry["seed"] == old_id:
                 entry["seed"] = new_id
@@ -529,6 +547,7 @@ class Window(QMainWindow):
         current = self._current_map()
         if current is None:
             return
+        self.prefs.get("reference_groups", {}).pop(current["id"], None)
         removed_name = current["name"]
         self.maps = [m for m in self.maps if m["id"] != current["id"]]
         self.prefs["maps"] = self.maps
@@ -637,6 +656,7 @@ class Window(QMainWindow):
         self.online.setEnabled(self.provider is not None)
         self.online.setToolTip("检索外部文献库" if self.provider is not None else "尚未接入在线检索服务")
         self.panel.discovery_enabled = self.provider is not None
+        self.panel.downstream_enabled = callable(getattr(self.provider, "citations", None))
         self.panel.download_enabled = self.downloader is not None
         if self.selection:
             self.select(self.selection, remember=False)
@@ -911,8 +931,213 @@ class Window(QMainWindow):
         dialog.exec()
         dialog.deleteLater()
 
+    def graph_menu(self, pos):
+        picked = self.graph.pick(pos)
+        if picked:
+            self.paper_menu(picked, self.graph.mapToGlobal(pos))
+
+    def list_menu(self, pos):
+        item = self.listing.itemAt(pos)
+        if item and item.data(Qt.ItemDataRole.UserRole):
+            self.paper_menu((item.data(Qt.ItemDataRole.UserRole),), self.listing.viewport().mapToGlobal(pos))
+
+    def paper_menu(self, picked, where):
+        if self.worker:
+            self.notify("后台任务进行中，仍可单击查看论文。")
+            return
+        pid = picked[0]
+        paper = self.library.papers[pid]
+        menu = QMenu(self)
+        actions = {}
+
+        def add(text, fn, enabled=True):
+            act = menu.addAction(text)
+            act.setEnabled(enabled)
+            actions[act] = fn
+
+        if len(picked) == 2:
+            add("查看引用依据", lambda: self.select(picked))
+            add("删除引用关系", lambda: self.remove_item(*picked))
+        else:
+            add("查看论文信息", lambda: self.select((pid,)))
+            add(
+                "阅读原文", lambda: self.open_reading(paper, None, None), bool(paper.paragraphs or paper.path)
+            )
+            add("打开网络来源", lambda: self.open_source(paper))
+            add("取消收藏" if pid in self.favorites else "加入收藏", lambda: self.bookmark(pid))
+            menu.addSeparator()
+            add(
+                "查找参考文献",
+                lambda: self.discover("references", pid),
+                bool(self.provider or paper.references),
+            )
+            add(
+                "查找引用本文的论文",
+                lambda: self.discover("citations", pid),
+                callable(getattr(self.provider, "citations", None)),
+            )
+            add("下载全文", lambda: self.download_paper(pid), self.downloader is not None)
+            add("重新匹配在线论文", lambda: self.match_paper(pid), self.provider is not None)
+            add("编辑论文信息", lambda: self.change_record(pid, edit_record(self, paper.record())))
+            add("关联本地 PDF", lambda: self.bind_pdf(pid))
+            add("重新解析 PDF", lambda: self.bind_pdf(pid, True), bool(paper.path))
+            menu.addSeparator()
+            add("从当前地图移除", lambda: self.remove_from_map(pid), bool(self.active_map))
+            add("从文献库删除", lambda: self.remove_item(pid))
+        chosen = menu.exec(where)
+        if chosen in actions:
+            try:
+                actions[chosen]()
+            except Exception as exc:
+                QMessageBox.warning(self, "操作未完成", str(exc))
+
+    def open_source(self, paper):
+        kind, _, value = paper.external_id.partition(":")
+        urls = {
+            "arxiv": "https://arxiv.org/abs/",
+            "doi": "https://doi.org/",
+            "pmid": "https://pubmed.ncbi.nlm.nih.gov/",
+            "pmcid": "https://pmc.ncbi.nlm.nih.gov/articles/",
+            "openalex": "https://openalex.org/",
+            "s2": "https://www.semanticscholar.org/paper/",
+        }
+        url = (
+            urls[kind] + quote(value)
+            if kind in urls
+            else "https://openalex.org/works?search=" + quote(paper.title)
+        )
+        QDesktopServices.openUrl(QUrl(url))
+
+    def change_record(self, pid, rec):
+        if not rec:
+            return
+        if (
+            self.library.papers[pid].title != rec.title
+            and QMessageBox.question(
+                self, "更新标题", "标题变化将重新定位指向该论文的引文，原有相关分析可能失效。继续？"
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self.library.edit_record(pid, rec)
+        self.rebuild()
+        self.select((pid,))
+
+    def match_paper(self, pid):
+        query, ok = QInputDialog.getText(
+            self, "重新匹配", "输入标题或标识符", text=self.library.papers[pid].title
+        )
+        if not ok or not query.strip():
+            return
+
+        def complete(records):
+            if not records:
+                self.notify("没有匹配结果。")
+                return
+            choices = [f"{r.title} · {r.author} {r.year} · {r.external_id}" for r in records]
+            name, ok = QInputDialog.getItem(
+                self, "重新匹配", "选择正确的题录，保留已关联的 PDF", choices, 0, False
+            )
+            if ok:
+                self.change_record(pid, records[choices.index(name)])
+
+        self.start_task(
+            "正在匹配论文…",
+            lambda progress: lookup(self.provider, "search", query),
+            complete,
+            discard_on_cancel=True,
+        )
+
+    def bind_pdf(self, pid, refresh=False):
+        p = self.library.papers[pid]
+        path = p.path if refresh else QFileDialog.getOpenFileName(self, "关联本地 PDF", "", "PDF (*.pdf)")[0]
+        if not path:
+            return
+        if not Path(path).is_file():
+            raise ValueError("文件已移动，请重新关联。")
+        if (
+            QMessageBox.question(
+                self,
+                "核对文件",
+                f"《{p.title}》\n{path}\n请确认文件对应此论文。正文变化后会重新定位引文并清除相关旧分析。",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        incoming = self.snapshot()
+
+        def complete(new):
+            self.library = incoming
+            self.remap(pid, new)
+            self.reset_view()
+            self.select((new,))
+            self.notify("已更新论文正文。")
+
+        self.start_task("正在解析 PDF…", lambda progress: incoming.attach_pdf(pid, Path(path)), complete)
+
+    def remove_from_map(self, pid):
+        current = self._current_map()
+        if not current:
+            return
+        if len(current["papers"]) == 1:
+            if (
+                QMessageBox.question(self, "移除最后一篇", "同时移除此地图视图？文献库保留。")
+                == QMessageBox.StandardButton.Yes
+            ):
+                self.delete_active_map()
+            return
+        current["papers"].remove(pid)
+        for members in self.prefs.get("reference_groups", {}).get(current["id"], {}).values():
+            if pid in members:
+                members.remove(pid)
+        if current["seed"] == pid:
+            current["seed"] = current["papers"][0]
+        current["positions"].pop(pid, None)
+        current["selection"] = []
+        self.clear_selection()
+        self.save_prefs()
+        self.reset_view()
+
+    def remove_item(self, pid, target=None):
+        msg = (
+            (
+                "从共享文献库和所有地图删除《"
+                + self.library.papers[pid].title
+                + "》及其连线和分析？保留 PDF 文件。"
+            )
+            if target is None
+            else "删除这条引用及分析？所有地图均受影响，自动匹配也将忽略此关系。"
+        )
+        if (
+            QMessageBox.question(
+                self,
+                "确认删除",
+                msg,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self.library.remove(pid, target)
+        if target is None:
+            for group in (self.favorites, self.recent, self.prefs.get("global_selection", [])):
+                if pid in group:
+                    group.remove(pid)
+            for groups in self.prefs.get("reference_groups", {}).values():
+                groups.pop(pid, None)
+                for members in groups.values():
+                    if pid in members:
+                        members.remove(pid)
+            self.maps = _clean_saved_maps(self.maps, self.library.papers)
+            if not self._current_map():
+                self.active_map = ""
+        self.clear_selection()
+        self.save_prefs()
+        self.reset_view()
+
     def discover(self, mode: Mode, seed: str = ""):
-        """关键词检索走候选勾选；查参考文献优先读取主论文末尾 References 并精选前 15 篇上图。"""
+        """关键词检索走候选勾选；参考文献可手动或按规则筛选，下游查询返回直接引用种子的论文。"""
         if self.worker:
             self.notify("已有任务正在运行，请稍候。")
             return
@@ -932,7 +1157,12 @@ class Window(QMainWindow):
                 return
         else:
             query = self.library.papers[seed].record()
-        titles = {"search": "在线检索", "references": "查找参考文献"}
+        titles = {"search": "在线检索", "references": "查找参考文献", "citations": "引用本文的论文（下游）"}
+        limit = 20
+        if mode == "citations":
+            limit, ok = QInputDialog.getInt(self, "查找引用本文的论文", "最多返回篇数", 20, 1, 100)
+            if not ok:
+                return
 
         def complete(records):
             self.message.hide()
@@ -947,236 +1177,193 @@ class Window(QMainWindow):
                 self.notify("已跳过种子论文本身。")
                 return
             self._register_in_active_map([*([seed] if seed else []), *ids])
-            self.reset_view()
-            self.select((seed or ids[0],))
+            if self.active_map == self.completion_map:
+                self.reset_view()
+                self.select((seed or ids[0],))
+            else:
+                self.rebuild()
             self.notify("已加入所选题录。虚线表示尚未从原文核对的引用。")
 
-        self.start_task("正在检索文献…", lambda progress: lookup(self.provider, mode, query), complete)
+        self.start_task(
+            "正在检索文献…",
+            lambda progress: lookup(self.provider, mode, query, limit=limit),
+            complete,
+            discard_on_cancel=True,
+        )
 
-    def extract_paper_references(self, seed_id: str, *, top_k: int = DEFAULT_TOP_K):
-        """若主论文尚无 PDF 则先自动下载全文，随后解析末尾全部 References，用内置 API 选前 15 篇上图，其余缓存。"""
-        if self.worker or seed_id not in self.library.papers:
+    def pending_jobs(self):
+        return [
+            j
+            for j in Journal.pending(self.library.storage)
+            if j.data.get("current", j.data["seed"]) in self.library.papers
+        ]
+
+    def show_tasks(self):
+        if not self.worker and self.pending_jobs():
+            self.task_dialog.resume.show()
+            if not self.task_dialog.log.toPlainText():
+                self.task_dialog.end("发现未完成的任务，请选择继续或重试。", False, True)
+        elif not self.worker and not self.task_dialog.log.toPlainText():
+            self.notify("暂无任务。")
             return
-        orig_seed_id = seed_id
-        dest_dir = self.library.storage / "Downloads"
+        if not self.worker:
+            self.task_dialog.resume.setVisible(bool(self.pending_jobs()))
+        self.task_dialog.show()
+        self.task_dialog.raise_()
+
+    def resume_task(self):
+        if self.worker:
+            return
+        jobs = self.pending_jobs()
+        if not jobs:
+            self.task_dialog.resume.hide()
+            return
+        labels = []
+        for j in jobs:
+            d = j.data
+            p = self.library.papers[d.get("current", d["seed"])]
+            labels.append(
+                ("参考文献" if d["kind"] == "refs" else "批量分析")
+                + f" · {p.title[:48]} · 已完成 {len(d['done'])} · 失败 {len(d['errors'])}"
+            )
+        labels = [f"{i}. {v}" for i, v in enumerate(labels, 1)]
+        name, ok = QInputDialog.getItem(self, "恢复任务", "继续未完成的工作或仅重试失败项", labels, 0, False)
+        if not ok:
+            return
+        job = jobs[labels.index(name)]
+        d = job.data
+        pid = d.get("current", d["seed"])
+        if d["errors"] and not d["active"]:
+            failures = [k for k in d["errors"] if k in self.library.papers]
+            choices = ["全部失败项"] + [
+                f"{i} · {self.library.papers[k].title[:48]} · {d['errors'][k]}"
+                for i, k in enumerate(failures, 1)
+            ]
+            choice, ok = QInputDialog.getItem(self, "选择重试范围", "已成功的项目会跳过", choices, 0, False)
+            if not ok:
+                return
+            if choice != choices[0]:
+                job.only = failures[choices.index(choice) - 1]
+        if d["kind"] == "refs":
+            self.extract_paper_references(pid, job=job)
+        else:
+            self.start_batch_analysis(pid, job=job)
+
+    def review_candidates(self, reply):
+        refs, chosen, warning, paper = reply["args"]
+        try:
+            picker = ReferencePicker(self, refs, chosen, warning, paper, self.manual_selection)
+            ok = picker.exec()
+            reply["result"] = (picker.selected if ok else set(), list(picker.refs.values()))
+            picker.deleteLater()
+        except Exception as exc:
+            reply["error"] = str(exc)
+        finally:
+            reply["event"].set()
+
+    def snapshot(self):
         incoming = Library(self.library.storage)
         incoming.papers = self.library.papers.copy()
         incoming.edges = self.library.edges.copy()
-        deepseek_key = load_env_values(self.env_path, storage=self.library.storage, prefer_file=True).get(
-            "DEEPSEEK_API_KEY", ""
-        )
-        if not deepseek_key and self.isVisible():
-            typed_key, ok = QInputDialog.getText(
-                self,
-                "智能解析末尾 References",
-                "填写 DeepSeek API Key 可由大模型精准完成参考文献语义切分与前 15 篇重要性评选\n"
-                "（填写后自动保存至本地 .env；若留空点击确定则使用本地去噪规则解析）：",
-                QLineEdit.EchoMode.Password,
+        return incoming
+
+    def remap(self, old, new):
+        if old == new:
+            return
+        for group in (self.favorites, self.recent, self.prefs.get("global_selection", [])):
+            group[:] = list(dict.fromkeys(new if k == old else k for k in group))
+        self._replace_paper_id_in_maps(old, new)
+        self.save_prefs()
+
+    def extract_paper_references(self, seed_id, *, top_k=DEFAULT_TOP_K, job=None):
+        if self.worker or seed_id not in self.library.papers:
+            return
+        visible = self.isVisible()
+        resuming = job is not None
+        if job is None:
+            previous = next(
+                (
+                    j
+                    for j in self.pending_jobs()
+                    if j.data["kind"] == "refs" and j.data.get("current", j.data["seed"]) == seed_id
+                ),
+                None,
             )
-            if not ok:
+            if previous and visible:
+                reply = QMessageBox.question(
+                    self,
+                    "已有未完成的任务",
+                    "继续上次任务？选择“否”将重新筛选并替换上次任务的进度。",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No
+                    | QMessageBox.StandardButton.Cancel,
+                )
+                if reply == QMessageBox.StandardButton.Cancel:
+                    return
+                if reply == QMessageBox.StandardButton.Yes:
+                    job = previous
+                    resuming = True
+        if job is None:
+            opts = (
+                configure(self, self.prefs.get("reference_options", {}))
+                if visible
+                else Options(count=top_k, confirm=False)
+            )
+            if opts is None:
                 return
-            if typed_key.strip():
-                deepseek_key = typed_key.strip()
-                save_env_file(self.env_path, {"DEEPSEEK_API_KEY": deepseek_key})
-        acad = self.provider if isinstance(self.provider, AcademicProvider) else None
+            job = Journal(self.library.storage, "refs", seed_id)
+            job.data.update(options=asdict(opts), map_id=self.active_map)
+        else:
+            opts = Options(**job.data["options"])
+        key = ""
+        if opts.ai and "selected" not in job.data:
+            key = load_env_values(self.env_path, storage=self.library.storage, prefer_file=True).get(
+                "DEEPSEEK_API_KEY", ""
+            )
+            if not key:
+                key, ok = QInputDialog.getText(
+                    self,
+                    "AI 辅助筛选",
+                    "输入本次使用的 DeepSeek Key，留空使用规则筛选",
+                    QLineEdit.EchoMode.Password,
+                )
+                if not ok:
+                    return
+        self.manual_selection = opts.mode == "手动选择"
+        incoming = self.snapshot()
 
         def work(progress):
-            cur_seed = orig_seed_id
-            incoming.refresh_pdf_content(cur_seed)
-            paper = incoming.papers[cur_seed]
-
-            if not paper.references and self.downloader is not None:
-                progress("正在自动下载主论文 PDF 以读取末尾 References…")
-                try:
-                    dl_res = self.downloader.download(paper.record(), dest_dir, progress=progress)
-                    progress("正在解析主论文 PDF 正文与末尾 References…")
-                    cur_seed = incoming.attach_pdf(cur_seed, dl_res.path)
-                    paper = incoming.papers[cur_seed]
-                except DownloadError:
-                    if self.provider is None:
-                        raise
-                    progress("主论文 PDF 暂无法直接下载，正在从在线学术库拉取参考文献列表…")
-                    online_refs = lookup(self.provider, "references", paper.record(), limit=80)
-                    if not online_refs:
-                        return cur_seed, [], 0, 0, True
-                    top_online = online_refs[:top_k]
-                    rest_online = online_refs[top_k:]
-                    selected_pairs = [(rec, []) for rec in top_online]
-                    cached_pool = [
-                        {
-                            "index": idx,
-                            "marker_label": str(idx),
-                            "title": rec.title,
-                            "author": rec.author,
-                            "year": rec.year,
-                            "external_id": rec.external_id,
-                            "raw_text": f"{rec.author}. {rec.title}. {rec.year}".strip(". "),
-                            "reason": "在线题录缓存（导入主文 PDF 后可定位引用段落）",
-                        }
-                        for idx, rec in enumerate(rest_online, start=top_k + 1)
-                    ]
-                    added = incoming.apply_extracted_references(
-                        cur_seed, selected_pairs, cached_pool, replace_previous=True
-                    )
-                    return (
-                        cur_seed,
-                        added,
-                        len(online_refs),
-                        len(online_refs),
-                        len(incoming.papers[cur_seed].reference_pool),
-                        True,
-                    )
-
-            mode_tip = (
-                "步骤 ①：正在结合几何排版与内置 API 精确提取论文末尾全部 References…"
-                if deepseek_key
-                else "步骤 ①：正在按双栏几何与悬挂缩进精确提取论文末尾全部 References…"
-            )
-            progress(mode_tip)
-            all_parsed = parse_paper_references(
-                paper.references,
-                paper.paragraphs,
-                deepseek_key=deepseek_key,
-            )
-            if not all_parsed:
-                raise RuntimeError(
-                    "未能从该论文末尾提取到可识别的 References 列表，请检查 PDF 是否为可复制文本。"
+            def review(refs, chosen, warning, paper):
+                return (
+                    QThread.currentThread().review(refs, chosen, warning, paper)
+                    if visible
+                    else (chosen, refs)
                 )
-            total_n = len(all_parsed)
 
-            accessible_pairs, inaccessible_refs = skim_and_filter_accessible_references(
-                all_parsed,
-                acad,
-                downloader=self.downloader,
-                progress=progress,
-            )
-            if accessible_pairs:
-                record_by_idx = {ref.index: rec for rec, ref in accessible_pairs}
-                candidate_pool = [ref for _, ref in accessible_pairs]
-                accessible_k = len(candidate_pool)
-            else:
-                fallback_resolved = resolve_references_batch(all_parsed, None)
-                record_by_idx = {ref.index: rec for rec, ref in fallback_resolved}
-                candidate_pool = [ref for _, ref in fallback_resolved]
-                accessible_k = 0
+            return run_references(incoming, self.provider, self.downloader, job, key, progress, review)
 
-            progress(
-                f"步骤 ③：提取 {total_n} 篇 → 可在线阅读/下载 {accessible_k or len(candidate_pool)} 篇，"
-                f"正在结合引用位置与通览内容精选前 {min(top_k, len(candidate_pool))} 篇…"
-            )
-            ranked_top, ranked_rest = select_significant_references(
-                paper.title,
-                paper.paragraphs,
-                candidate_pool,
-                top_k=top_k,
-                deepseek_key=deepseek_key,
-            )
-
-            final_selected: list[tuple[object, ParsedReference, Path | None, list[dict]]] = []
-            demoted_refs: list[ParsedReference] = []
-
-            if self.downloader is not None and accessible_pairs:
-                ordered_queue = [*ranked_top, *ranked_rest]
-                cursor = 0
-                while len(final_selected) < top_k and cursor < len(ordered_queue):
-                    need = top_k - len(final_selected)
-                    batch_refs = ordered_queue[cursor : cursor + need]
-                    cursor += len(batch_refs)
-                    progress(
-                        f"步骤 ③：正在下载/拉取核心参考文献全文与在线内容 ({len(final_selected)}/{min(top_k, len(ordered_queue))})…"
-                    )
-
-                    def fetch_one(ref_item: ParsedReference):
-                        rec_item = record_by_idx[ref_item.index]
-                        try:
-                            p_path, p_paras, _p_refs, _src = self.downloader.fetch_readable_fulltext(
-                                rec_item,
-                                dest_dir,
-                                meta=ref_item.meta,
-                                overview_fallback=ref_item.overview,
-                            )
-                            return rec_item, ref_item, p_path, p_paras, True
-                        except DownloadError:
-                            return rec_item, ref_item, None, [], False
-
-                    with ThreadPoolExecutor(max_workers=min(4, len(batch_refs))) as pool:
-                        batch_outcomes = list(pool.map(fetch_one, batch_refs))
-
-                    for rec_item, ref_item, p_path, p_paras, ok_flag in batch_outcomes:
-                        if ok_flag and len(final_selected) < top_k:
-                            final_selected.append((rec_item, ref_item, p_path, p_paras))
-                        else:
-                            demoted_refs.append(
-                                replace(ref_item, reason="全文受权限限制暂无法直接获取（已退入引用库）")
-                            )
-                unused_runners = ordered_queue[cursor:]
-                cached_all = [*unused_runners, *demoted_refs, *inaccessible_refs]
-            else:
-                final_selected = [(record_by_idx[r.index], r, None, []) for r in ranked_top]
-                cached_all = [*ranked_rest, *inaccessible_refs]
-
-            cached_all.sort(key=lambda r: r.index)
-            selected_pairs = [(rec, ref.items) for rec, ref, _path, _paras in final_selected]
-            cached_pool = [r.to_pool_dict() for r in cached_all]
-            added = incoming.apply_extracted_references(
-                cur_seed, selected_pairs, cached_pool, replace_previous=True
-            )
-
-            ext_to_local = {p.external_id: p.id for p in incoming.papers.values() if p.external_id}
-            final_added: list[str] = []
-            for rec, _ref, pdf_path, online_paras in final_selected:
-                pid = ext_to_local.get(rec.external_id)
-                if not pid or pid not in incoming.papers or pid == cur_seed:
-                    continue
-                if pdf_path is not None and pdf_path.is_file():
-                    pid = incoming.attach_pdf(pid, pdf_path)
-                elif online_paras:
-                    incoming.attach_online_paragraphs(pid, online_paras)
-                if pid not in final_added:
-                    final_added.append(pid)
-
-            return (
-                cur_seed,
-                final_added or added,
-                total_n,
-                accessible_k,
-                len(incoming.papers[cur_seed].reference_pool),
-                False,
-            )
-
-        def complete(outcome):
-            final_seed, added_ids, total_count, accessible_k, cached_count, used_fallback = outcome
+        def sync():
             self.library = incoming
-            self.favorites[:] = [k for k in self.favorites if k in self.library.papers]
-            self.recent[:] = [k for k in self.recent if k in self.library.papers]
-            if orig_seed_id != final_seed:
-                for group in (self.favorites, self.recent):
-                    while orig_seed_id in group:
-                        idx = group.index(orig_seed_id)
-                        if final_seed in group:
-                            group.pop(idx)
-                        else:
-                            group[idx] = final_seed
-                self._replace_paper_id_in_maps(orig_seed_id, final_seed)
-                self.save_prefs()
+            state = job.data
+            seed = state.get("current", seed_id)
+            self.remap(state["seed"], seed)
+            mapping = state.get("merged", {})
+            for old, new in mapping.items():
+                self.remap(old, new)
+            ids = [mapping.get(k, k) for k in state.get("ids", [])]
+            origin = state["map_id"]
+            if ids and not (resuming and state.get("registered")):
+                self.register_references(origin, seed, ids)
+                state["registered"] = True
+                job.save()
+            self.rebuild()
+            if ids and origin == self.active_map:
+                self.reset_view()
+                self.select((seed,))
+            elif self.selection:
+                self.select(self.selection, remember=False)
 
-            if not added_ids and total_count == 0:
-                self.notify("未找到该论文的参考文献记录。")
-                return
-
-            self._register_in_active_map([final_seed, *added_ids])
-            self.reset_view()
-            self.select((final_seed,))
-            if used_fallback:
-                self.notify(
-                    f"主论文 PDF 受权限限制暂未下载；已从在线库选取前 {len(added_ids)} 篇上图，其余 {cached_count} 篇存入引用库。"
-                )
-            else:
-                self.notify(
-                    f"提取 {total_count} 篇，精选 {len(added_ids)} 篇上图，其中 {sum(incoming.papers[k].has_fulltext for k in added_ids)} 篇有正文。引用库另存 {cached_count} 篇。"
-                )
-
-        self.start_task("正在解析论文末尾 References 并筛选核心引用…", work, complete)
+        self.start_task("正在准备参考文献…", work, self.notify, settle=sync)
 
     def promote_cached_reference(self, seed_id: str, ref_index: int):
         """将某篇缓存引用库中的参考文献移入当前地图，并建立与主论文的引用连线。"""
@@ -1211,14 +1398,18 @@ class Window(QMainWindow):
                     elif p_paras:
                         incoming.attach_online_paragraphs(pid, p_paras)
                     added = [pid]
-                except DownloadError:
-                    pass
+                except (DownloadError, Cancelled) as exc:
+                    progress(str(exc))
             return added, rec.title
 
         def complete(outcome):
             added_ids, title_text = outcome
             self.library = incoming
             self._register_in_active_map([seed_id, *added_ids])
+            if self.completion_map != self.active_map:
+                self.rebuild()
+                self.notify("已加入发起任务的地图。")
+                return
             self.reset_view()
             self.select((added_ids[0],) if added_ids else (seed_id,))
             self.notify(f"已将《{title_text[:40]}》从缓存引用库加入当前地图。")
@@ -1237,6 +1428,7 @@ class Window(QMainWindow):
 
         def work(progress):
             result = self.downloader.download(record, dest_dir, progress=progress)
+            check_stop()
             progress("正在解析 PDF 原文并匹配引文…")
             merged_id = incoming.attach_pdf(paper_id, result.path)
             return merged_id, result.source
@@ -1244,16 +1436,7 @@ class Window(QMainWindow):
         def complete(outcome):
             merged_id, source = outcome
             self.library = incoming
-            if paper_id != merged_id:
-                for group in (self.favorites, self.recent):
-                    while paper_id in group:
-                        idx = group.index(paper_id)
-                        if merged_id in group:
-                            group.pop(idx)
-                        else:
-                            group[idx] = merged_id
-                self._replace_paper_id_in_maps(paper_id, merged_id)
-                self.save_prefs()
+            self.remap(paper_id, merged_id)
             next_sel = self.selection
             if next_sel:
                 mapped = tuple(merged_id if k == paper_id else k for k in next_sel)
@@ -1292,6 +1475,10 @@ class Window(QMainWindow):
         def complete(ids):
             self.library = incoming
             self._register_in_active_map(ids)
+            if self.completion_map != self.active_map:
+                self.rebuild()
+                self.notify("已将论文导入原地图。")
+                return
             self.reset_view()
             self.select((ids[-1],))
             self.notify(f"已载入 {len(ids)} 篇论文，文献库共 {len(incoming.papers)} 篇。")
@@ -1336,9 +1523,9 @@ class Window(QMainWindow):
             self.rebuild()
             self.notify("分析已保存，可在引用分析栏查看各处证据。")
 
-        self.start_task("正在准备引用分析…", compute, complete)
+        self.start_task("正在准备引用分析…", compute, complete, discard_on_cancel=True)
 
-    def start_batch_analysis(self, target_id: str, *, api_key: str = ""):
+    def start_batch_analysis(self, target_id: str, *, api_key: str = "", job=None):
         """进入 Part 2：依次通读所有已就绪的核心参考文献生成阅读笔记，并回查主论文完成归因分析与地图更新。"""
         if self.worker or target_id not in self.library.papers:
             self.notify("当前已有任务运行或未找到目标论文。")
@@ -1360,6 +1547,20 @@ class Window(QMainWindow):
             return
         pending = [e for e in ready_edges if not any(row.get("claims") for row in e.items)]
         edges_to_run = pending or ready_edges
+        if job:
+            edges_to_run = [
+                e
+                for e in ready_edges
+                if e.source in job.data["ids"]
+                and e.source not in job.data["done"]
+                and (not job.only or job.only == e.source)
+            ]
+            if not edges_to_run:
+                self.notify("没有仍可处理的引用，请核对正文和引用位置。")
+                return
+        else:
+            job = Journal(self.library.storage, "batch", target_id)
+            job.data["ids"] = [e.source for e in edges_to_run]
 
         key = api_key.strip() or load_env_values(
             self.env_path, storage=self.library.storage, prefer_file=True
@@ -1383,92 +1584,111 @@ class Window(QMainWindow):
 
         memory_dir = self.library.storage / "Memory"
 
-        def compute(progress):
-            updated_items: list[tuple[tuple[str, str], list[dict]]] = []
-            total_edges = len(edges_to_run)
-            for idx, edge in enumerate(edges_to_run, start=1):
-                source = self.library.papers[edge.source]
-                short_title = source.title[:34] + ("…" if len(source.title) > 34 else "")
-                progress(f"Part 2 ({idx}/{total_edges}) · 正在通读并对比《{short_title}》…")
-                items = analyze(
-                    source,
-                    target,
-                    edge.items,
-                    key,
-                    memory_dir,
-                    lambda msg, i=idx, n=total_edges, t=short_title: progress(
-                        f"Part 2 ({i}/{n}) 《{t}》：{msg}"
-                    ),
-                )
-                updated_items.append(((edge.source, edge.target), items))
-            return updated_items
+        incoming = self.snapshot()
 
-        def complete(updated_list):
-            by_pair = dict(updated_list)
-            backups = {}
-            for edge in self.library.edges:
-                pair = (edge.source, edge.target)
-                if pair in by_pair:
-                    backups[pair] = edge.items
-                    edge.items = by_pair[pair]
-            try:
-                self.library.save()
-            except Exception:
-                for edge in self.library.edges:
-                    pair = (edge.source, edge.target)
-                    if pair in backups:
-                        edge.items = backups[pair]
-                raise
+        def compute(progress):
+            job.data["active"] = True
+            job.save()
+            for i, edge in enumerate(edges_to_run, 1):
+                check_stop()
+                source = incoming.papers[edge.source]
+
+                def report(message, i=i, title=source.title):
+                    check_stop()
+                    progress(f"分析 {i - 1}/{len(edges_to_run)} · {title[:30]} · {message}")
+
+                try:
+                    items = analyze(source, target, edge.items, key, memory_dir, report)
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    error = str(exc) if isinstance(exc, ValueError | RuntimeError) else type(exc).__name__
+                    job.record(edge.source, error)
+                    progress(f"{source.title[:44]} · {error}")
+                    continue
+                idx = incoming.edges.index(edge)
+                incoming.edges[idx] = replace(edge, items=items)
+                try:
+                    incoming.save()
+                except Exception:
+                    incoming.edges[idx] = edge
+                    raise
+                job.record(edge.source)
+                progress(f"分析 {i}/{len(edges_to_run)} · 已保存 {source.title[:42]}")
+            job.finish()
+            return f"已保存 {len(job.data['done'])} 篇分析 · 失败 {len(job.data['errors'])} 篇"
+
+        def sync():
+            self.library = incoming
             self.rebuild()
             if self.selection:
                 self.select(self.selection, remember=False)
-            else:
-                self.select((target_id,), remember=False)
-            self.notify(
-                f"已完成 {len(updated_list)} 篇核心参考文献的通读笔记与引用归因分析，地图关系标签已更新！"
-            )
 
-        self.start_task(f"正在批量通读并分析 {len(edges_to_run)} 篇核心参考文献…", compute, complete)
+        self.start_task("正在批量分析…", compute, self.notify, settle=sync)
 
-    def start_task(self, message, work, complete):
+    def start_task(self, message, work, complete, *, settle=None, discard_on_cancel=False):
         if self.worker:
-            self.notify("请等待当前导入或分析完成。")
+            self.notify("请等待当前任务完成。")
             return
         self.notify(message, 0)
-        self.upload.setEnabled(False)
-        self.online.setEnabled(False)
-        self.new_map_btn.setEnabled(False)
+        for btn in (self.upload, self.online, self.new_map_btn):
+            btn.setEnabled(False)
         self.panel.busy = True
-        self.panel.run_btn.setEnabled(self.panel.edge is None)
+        self.panel.run_btn.setEnabled(False)
         task = self.worker = Task(work, self)
+        self.tasks_btn.setText("进度")
+        self.task_dialog.begin(task, message)
+        if self.isVisible() and settle:
+            self.task_dialog.show()
         task.progress.connect(self.report_progress)
-
-        def finish():
-            self.worker = None
-            self.panel.busy = False
-            self.panel.run_btn.setEnabled(True)
-            self.upload.setEnabled(True)
-            self.new_map_btn.setEnabled(True)
-            self.online.setEnabled(self.provider is not None)
-            try:
-                if task.error:
-                    raise RuntimeError(task.error)
-                complete(task.result)
-            except Exception as error:
-                self.message.hide()
-                QMessageBox.warning(self, "操作未完成", str(error))
-            finally:
-                task.deleteLater()
-
-        task.finished.connect(finish)
+        task.review_requested.connect(self.review_candidates)
+        task.finished.connect(self.finish_task)
+        task.discard_on_cancel = discard_on_cancel
+        task.complete = complete
+        task.settle = settle
         task.start()
 
+    def finish_task(self):
+        task = self.worker
+        self.worker = None
+        self.panel.busy = False
+        if self.selection and self._valid_saved_selection(list(self.selection)):
+            self.select(self.selection, remember=False)
+        else:
+            self.panel.run_btn.setEnabled(True)
+        self.upload.setEnabled(True)
+        self.new_map_btn.setEnabled(True)
+        self.online.setEnabled(self.provider is not None)
+        self.tasks_btn.setText("任务")
+        self.completion_map = task.map_id
+        success = False
+        try:
+            if task.settle:
+                task.settle()
+            if task.error:
+                raise RuntimeError(task.error)
+            if task.cancelled or (task.cancel.is_set() and task.discard_on_cancel):
+                self.notify("已取消，已完成的工作已保留。")
+            else:
+                task.complete(task.result)
+                success = True
+        except Exception as exc:
+            self.notify(str(exc))
+            QMessageBox.warning(self, "操作未完成", str(exc))
+        finally:
+            del self.completion_map
+            if not self.worker:
+                self.task_dialog.end(self.message.text(), success, bool(self.pending_jobs()))
+            task.deleteLater()
+
     def report_progress(self, message):
-        self.notify(message, 0)
+        self.task_dialog.update_status(message)
+        self.notify(message[:85], 0)
 
     def closeEvent(self, event):
         if self.worker:
-            self.notify("正在保存论文或分析结果，请等待任务完成再关闭。")
+            self.show_tasks()
+            self.notify("任务仍在运行，可先取消并等待当前请求结束。")
             event.ignore()
             return
         event.accept()

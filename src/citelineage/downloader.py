@@ -29,6 +29,7 @@ from .academic import (
 from .config import AccountConfig, load_account_config
 from .fulltext import matching_key, read_paper
 from .search import Record, SearchError
+from .tasks import check_stop
 
 MAX_PDF_BYTES = 80 * 1024 * 1024
 _MUPDF_LOCK = threading.RLock()
@@ -90,6 +91,7 @@ class PaperDownloader:
         )
 
     def _fetch_json_optional(self, url: str) -> dict | None:
+        check_stop()
         request = Request(url, headers={"User-Agent": self.config.user_agent(), "Accept": "application/json"})
         try:
             status, _, raw = self._transport(request, min(self.timeout, 20.0))
@@ -160,7 +162,9 @@ class PaperDownloader:
                     urls.append(pdf)
         return urls
 
-    def resolve_candidates(self, seed: Record) -> list[tuple[str, str, dict[str, str]]]:
+    def resolve_candidates(
+        self, seed: Record, *, meta: WorkMeta | None = None
+    ) -> list[tuple[str, str, dict[str, str]]]:
         """按 arXiv → PMC → 开放获取 → 出版商 API / 校园网直链 的顺序生成候选下载列表。"""
         arxiv_urls: list[tuple[str, str, dict[str, str]]] = []
         oa_urls: list[tuple[str, str, dict[str, str]]] = []
@@ -195,11 +199,11 @@ class PaperDownloader:
         if direct_arxiv:
             push(arxiv_urls, "arXiv", f"https://arxiv.org/pdf/{direct_arxiv}.pdf")
 
-        meta: WorkMeta | None = None
-        try:
-            meta = self.provider.resolve_work(seed)
-        except SearchError:
-            meta = None
+        if not meta or meta.record.external_id != seed.external_id:
+            try:
+                meta = self.provider.resolve_work(seed)
+            except SearchError:
+                meta = None
 
         doi = (meta.doi if meta else "") or extract_doi(seed.external_id)
         arxiv_id = direct_arxiv or (meta.arxiv_id if meta else "")
@@ -282,12 +286,13 @@ class PaperDownloader:
         seed: Record,
         dest_dir: Path,
         *,
+        meta: WorkMeta | None = None,
         progress: Callable[[str], None] | None = None,
     ) -> DownloadResult:
         """依次尝试候选源下载并验证 PDF，成功后原子写入 dest_dir。"""
         if progress:
             progress("正在定位 arXiv 与开放获取全文链接…")
-        candidates = self.resolve_candidates(seed)
+        candidates = self.resolve_candidates(seed, meta=meta)
         if not candidates:
             raise DownloadError("未找到该论文的 arXiv 或开放获取 PDF 链接，请手动下载后点击“导入全文 PDF”。")
 
@@ -295,8 +300,10 @@ class PaperDownloader:
         target_dir.mkdir(parents=True, exist_ok=True)
         network_failed = False
         auth_failed = False
+        problem = ""
 
         for source, url, extra_headers in candidates:
+            check_stop()
             if progress:
                 progress(f"正在尝试从 {source} 下载全文 PDF…")
             headers = {"User-Agent": self.config.user_agent()}
@@ -320,7 +327,28 @@ class PaperDownloader:
 
             pdf_bytes = _valid_pdf_bytes(payload)
             if pdf_bytes is None:
+                if len(payload) > MAX_PDF_BYTES:
+                    problem = "PDF 超过 80 MiB。"
+                elif b"%PDF-" in payload[:1024]:
+                    problem = "PDF 损坏或无法打开。"
+                else:
+                    problem = problem or "服务器返回的不是 PDF，可能需要登录。"
                 continue
+            with _MUPDF_LOCK, pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+                if doc.needs_pass or not any(page.get_text().strip() for page in doc):
+                    problem = "PDF 加密或没有可提取文字，请先解密或 OCR。"
+                    continue
+                lines = [matching_key(v) for v in doc[0].get_text().splitlines()[:45]]
+                title = matching_key(seed.title)
+                front = " ".join(lines)
+                words = set(title.split())
+                if (
+                    title
+                    and title not in front
+                    and len(words & set(front.split())) / max(1, len(words)) < 0.75
+                ):
+                    problem = "PDF 首页与目标标题不符，请核对后手动关联。"
+                    continue
 
             digest = sha256(pdf_bytes).hexdigest()
             final_path = target_dir / _safe_filename(seed, digest)
@@ -341,11 +369,13 @@ class PaperDownloader:
                 raise
             return DownloadResult(final_path, source)
 
-        if network_failed and not auth_failed:
-            raise DownloadError("连接全文服务器失败，请检查网络连接或在设置中配置 HTTP/HTTPS 代理。")
-        raise DownloadError(
-            "未能直接下载有效 PDF（该论文可能不在 arXiv 或受出版商访问权限限制），请通过校园网浏览器下载后手动导入。"
-        )
+        if problem:
+            raise DownloadError(problem)
+        if auth_failed:
+            raise DownloadError("出版商要求登录或订阅权限，请核对凭证。")
+        if network_failed:
+            raise DownloadError("全文服务器超时或网络连接失败，请检查代理。")
+        raise DownloadError("未找到可用的开放全文，请通过浏览器获取后手动关联。")
 
     def has_pdf_candidate(self, meta: WorkMeta | None, seed: Record) -> bool:
         """快速判断一篇已检索到的文献是否具备可下载的全文 PDF 渠道。"""
@@ -373,23 +403,23 @@ class PaperDownloader:
     ) -> tuple[Path | None, list[dict], list[str], str]:
         """优先下载本地 PDF 提取全文；若出版商封锁 PDF，则回退至 Europe PMC 在线全文或在线通览内容。"""
         try:
-            dl = self.download(seed, dest_dir, progress=progress)
+            dl = self.download(seed, dest_dir, progress=progress, meta=meta)
             with _MUPDF_LOCK:
                 _, paragraphs, refs = read_paper(dl.path, "B")
             if paragraphs:
                 return dl.path, paragraphs, refs, dl.source
-        except (DownloadError, ValueError, OSError):
-            pass
+        except (DownloadError, ValueError, OSError) as exc:
+            failure = str(exc) if isinstance(exc, DownloadError) else "全文文件无法读取。"
+        else:
+            failure = "PDF 没有可提取文字，请先 OCR。"
 
         pmcid = (meta.pmcid if meta else "") or extract_pmcid(seed.external_id)
         if not pmcid and meta and (meta.doi or meta.pmid):
             pmcid = self._lookup_europe_pmc_pmcid(meta.doi, meta.pmid)
-        if pmcid:
-            pmc_paragraphs = self.provider.fetch_europe_pmc_paragraphs(pmcid)
+        pmc_paragraphs = self.provider.fetch_europe_pmc_paragraphs(pmcid) if pmcid else []
+        if pmc_paragraphs:
             if any(p["section"] != "Abstract" for p in pmc_paragraphs):
                 return None, pmc_paragraphs, [], "Europe PMC 在线全文"
-
-        if pmc_paragraphs:
             overview_fallback = pmc_paragraphs[0]["text"]
         abstract_text = " ".join(((meta.abstract if meta else "") or overview_fallback).split()).strip()
         if len(abstract_text) >= 40:
@@ -400,6 +430,6 @@ class PaperDownloader:
                     "text": abstract_text,
                 }
             ]
-            return None, online_paragraphs, [], "在线摘要阅读"
+            return None, online_paragraphs, [], "在线摘要阅读 · " + failure
 
-        raise DownloadError("该文献既无法直接下载 PDF，也未检索到可用的在线阅读全文。")
+        raise DownloadError(failure)

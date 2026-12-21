@@ -118,6 +118,7 @@ class Inspector(QWidget):
     downloadPaper = Signal(str)
     promoteReference = Signal(str, int)
     batchAnalyze = Signal(str)
+    downstream_enabled = False
     discovery_enabled = False
     download_enabled = False
 
@@ -420,11 +421,16 @@ class Inspector(QWidget):
             if upstream and (self.discovery_enabled or bool(paper.references)):
                 more = button(
                     "在线查找",
-                    tip="读取本文末尾全部 References（未下载时先自动下载 PDF），用内置 API 精选前 15 篇上图，其余缓存至引用库",
+                    tip="读取本文末尾全部 References（未下载时先自动下载 PDF），选择或推荐文献上图，其余缓存至引用库",
                     style="link",
                 )
                 more.setEnabled(not self.busy)
                 more.clicked.connect(lambda: self.discover.emit("references", paper.id))
+                group.layout().addWidget(more)
+            if not upstream and self.downstream_enabled:
+                more = button("查下游", tip="查找引用本文的后续论文", style="link")
+                more.setEnabled(not self.busy)
+                more.clicked.connect(lambda: self.discover.emit("citations", paper.id))
                 group.layout().addWidget(more)
             self.add(group, 10)
             if upstream and paper.has_fulltext:

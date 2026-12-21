@@ -236,7 +236,7 @@ class CitationMap(QWidget):
         if saved_positions:
             restored = 0
             for key, coords in saved_positions.items():
-                if key in self.papers and isinstance(coords, (list, tuple)) and len(coords) == 2:
+                if key in self.papers and isinstance(coords, list | tuple) and len(coords) == 2:
                     self.positions[key] = QPointF(float(coords[0]), float(coords[1]))
                     restored += 1
             self._normalize_scene_bounds(preserve_origin=(restored == len(self.papers)))

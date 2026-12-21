@@ -6,6 +6,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -15,6 +16,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from .config import AccountConfig, load_account_config
 from .fulltext import matching_key
 from .search import Record, SearchError
+from .tasks import check_stop, submit
 
 Transport = Callable[[Request, float], tuple[int, dict[str, str], bytes]]
 
@@ -221,6 +223,7 @@ class AcademicProvider:
         headers: dict[str, str] | None = None,
         allow_404: bool = False,
     ) -> bytes | None:
+        check_stop()
         req_headers = {"User-Agent": self.config.user_agent(), "Accept": "*/*"}
         if headers:
             req_headers.update(headers)
@@ -874,21 +877,106 @@ class AcademicProvider:
             hit = self._resolve_by_identifier(direct_id)
             return [hit.record] if hit is not None else []
 
-        errors: list[SearchError] = []
-        for backend in (
-            lambda: self.search_openalex_works(text, limit=limit),
-            lambda: self.search_s2_works(text, limit=limit),
-            lambda: self.search_arxiv(text, limit=limit),
-        ):
-            try:
-                works = backend()
-                if works:
-                    return [w.record for w in works[:limit]]
-            except SearchError as err:
-                errors.append(err)
+        # Preserve provider order for ties even if responses arrive out of order.
+        def title_arxiv(query, *, limit):
+            if len(query.split()) >= 4:
+                matches = self.search_arxiv(query, limit=limit, title_only=True)
+                if matches:
+                    return matches
+            return self.search_arxiv(query, limit=limit)
 
-        if errors and len(errors) == 3:
+        backends = (self.search_openalex_works, self.search_s2_works, title_arxiv)
+        errors = []
+        candidates = []
+        terms = set(matching_key(text).split())
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            # Keep enough candidates to rank full titles even when the UI requests only a few.
+            fetch_limit = max(15, limit) if len(text.split()) >= 4 else limit
+            futures = [submit(pool, fn, text, limit=fetch_limit) for fn in backends]
+            for future in futures:
+                try:
+                    works = future.result()
+                except SearchError as exc:
+                    errors.append(exc)
+                    continue
+                for rank, work in enumerate(works):
+                    title = matching_key(work.record.title)
+                    coverage = len(terms & set(title.split())) / max(1, len(terms))
+                    candidates.append(((title == matching_key(text), coverage, -rank, bool(work.doi)), work))
+        if len(terms) >= 4 and not any(rank[0] for rank, _ in candidates):
+            # Full-text keyword hits may all be papers mentioning the requested title.
+            phrase = text.replace('"', " ").strip()
+            params = self._openalex_params({"filter": f'title.search:"{phrase}"', "per-page": 10})
+            try:
+                data = self._request_json("https://api.openalex.org/works?" + params)
+                for row in (data or {}).get("results", []):
+                    hit = self._parse_openalex_work(row) if isinstance(row, dict) else None
+                    if hit and matching_key(hit.record.title) == matching_key(text):
+                        candidates.append(((True, 1.0, 0, bool(hit.doi)), hit))
+            except SearchError:
+                pass
+        if not candidates and len(errors) == 3:
             raise errors[0]
+        hits = []
+        ids = set()
+        seen_titles = {}
+        for _, work in sorted(candidates, key=lambda pair: pair[0], reverse=True):
+            rec = work.record
+            aliases = {rec.external_id}
+            for attr in ("doi", "arxiv_id", "openalex_id", "pmid", "pmcid", "s2_id"):
+                val = getattr(work, attr)
+                if val:
+                    aliases.add(canonical_external_id(**{attr: val}))
+            aliases.discard("")
+            duplicate = bool(ids & aliases)
+            ids.update(aliases)
+            signature = (matching_key(rec.title), rec.year, matching_key(rec.author))
+            if all(signature):
+                previous = seen_titles.get(signature)
+                if previous and not (previous.doi and work.doi and previous.doi != work.doi):
+                    duplicate = True
+                seen_titles.setdefault(signature, work)
+            if not duplicate:
+                hits.append(rec)
+        return hits[:limit]
+
+    def citations(self, seed: Record, *, limit: int = 20) -> list[Record]:
+        """Papers citing seed. Never infer downstream edges from title similarity."""
+        limit = max(1, min(limit, 100))
+        meta = self.resolve_work(seed)
+        error = None
+        if meta.openalex_id:
+            params = self._openalex_params({"filter": "cites:" + meta.openalex_id, "per-page": limit})
+            try:
+                data = self._request_json("https://api.openalex.org/works?" + params)
+                rows = (data or {}).get("results", [])
+                works = [self._parse_openalex_work(r) for r in rows if isinstance(r, dict)]
+                if any(works):
+                    return [w.record for w in works if w][:limit]
+            except SearchError as exc:
+                error = exc
+        sid = meta.s2_id or next(
+            (p + v for p, v in (("DOI:", meta.doi), ("ARXIV:", meta.arxiv_id), ("PMID:", meta.pmid)) if v), ""
+        )
+        if sid:
+            params = urlencode({"fields": "title,authors,year,externalIds", "limit": limit})
+            data = self._request_json(
+                "https://api.semanticscholar.org/graph/v1/paper/"
+                + quote(sid, safe=":")
+                + "/citations?"
+                + params,
+                headers=self._s2_headers(),
+                allow_404=True,
+            )
+            rows = (data or {}).get("data", [])
+            works = [
+                self._parse_s2_work(r["citingPaper"])
+                for r in rows
+                if isinstance(r, dict) and isinstance(r.get("citingPaper"), dict)
+            ]
+            return [w.record for w in works if w][:limit]
+        if error:
+            raise error
         return []
 
     def references(self, seed: Record, *, limit: int = 20) -> list[Record]:

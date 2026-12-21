@@ -15,7 +15,7 @@ import pymupdf
 from citelineage.academic import AcademicProvider
 from citelineage.config import AccountConfig
 from citelineage.desktop.library import Library
-from citelineage.downloader import PaperDownloader
+from citelineage.downloader import DownloadError, PaperDownloader
 from citelineage.ref_extractor import (
     parse_paper_references,
     resolve_single_reference,
@@ -74,6 +74,40 @@ def build_paper_with_20_refs_pdf(title: str) -> bytes:
 
 
 class ReferenceExtractorUnitTests(unittest.TestCase):
+    def test_single_numbered_reference_preserves_original_marker(self):
+        for marker, number in [("[3]", "3"), ("12.", "12"), ("7)", "7")]:
+            with self.subTest(marker=marker):
+                body = [{"id": "B:p1:1", "section": "Methods", "text": f"We use [{number}]."}]
+                (ref,) = parse_paper_references([f"{marker} Li. An Example Method for Testing. 2022."], body)
+                self.assertEqual(ref.number, number)
+                self.assertEqual(ref.items[0]["paragraph"]["citation_marker"], number)
+
+    def test_reselection_keeps_online_fulltext_and_edge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Library(Path(tmp))
+            (seed,) = lib.add_records([Record("Seed", "demo:b")])
+            (prior,) = lib.add_records([Record("Prior", "demo:a")], "references", seed)
+            body = [{"id": "B:p1:1", "section": "Methods", "text": "Online method description."}]
+            lib.attach_online_paragraphs(prior, body)
+            lib.apply_extracted_references(seed, [(Record("New", "demo:c"), [])], [], replace_previous=True)
+            lib.load()
+            self.assertEqual(lib.papers[prior].paragraphs, body)
+            self.assertIn((prior, seed), [(edge.source, edge.target) for edge in lib.edges])
+
+    def test_missing_pmcid_falls_back_to_overview_or_download_error(self):
+        downloader = PaperDownloader(AccountConfig())
+        seed = Record("Example", "demo:a")
+        overview = "This overview contains enough text for an abstract preview."
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(downloader, "download", side_effect=DownloadError),
+        ):
+            _, rows, _, _ = downloader.fetch_readable_fulltext(seed, Path(tmp), overview_fallback=overview)
+            self.assertEqual(rows[0]["text"], overview)
+            self.assertEqual(rows[0]["section"], "Online Abstract & Overview")
+            with self.assertRaises(DownloadError):
+                downloader.fetch_readable_fulltext(seed, Path(tmp))
+
     def test_parses_mixed_formats_and_ranks_method_citations_over_background_lumps(self):
         paragraphs = [
             {
@@ -438,6 +472,28 @@ class EndToEndDesktopReferencePipelineTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
 
         cls.app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+
+    def test_empty_online_references_after_download_failure(self):
+        from citelineage.desktop.app import Window
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Library(Path(tmp))
+            (seed,) = lib.add_records([Record("Seed", "demo:b")])
+            provider = AcademicProvider(AccountConfig())
+            win = Window(lib, provider)
+            with (
+                patch("citelineage.desktop.app.load_env_values", return_value={}),
+                patch.object(win.downloader, "download", side_effect=DownloadError),
+                patch.object(provider, "references", return_value=[]),
+                patch("citelineage.desktop.app.QMessageBox.warning") as warning,
+            ):
+                win.discover("references", seed)
+                self.assertTrue(win.worker.wait(5000))
+                self.app.processEvents()
+                warning.assert_not_called()
+                self.assertIsNone(win.worker)
+                self.assertEqual(win.message.text(), "未找到该论文的参考文献记录。")
+            win.close()
 
     def test_online_seed_autodownloads_pdf_places_top15_on_map_and_caches_remaining_5(self):
         from citelineage.desktop.app import Window
