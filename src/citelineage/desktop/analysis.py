@@ -18,6 +18,8 @@ quote 须逐字摘取，保留目标引用标记。多篇合引中若无法将�
 
 
 def _paragraphs(paper, role):
+    if not paper.has_fulltext:
+        raise ValueError(f"{role}《{paper.title}》目前为{paper.content_label}，请补齐正文后再分析。")
     # 一篇论文在不同连线中的角色可能不同。只对当前分析的副本重编号，保留文献库中的原始 ID。
     result = []
     for row in paper.paragraphs:

@@ -115,7 +115,11 @@ class Inspector(QWidget):
     focusPaper = Signal(str)
     importFile = Signal()
     discover = Signal(str, str)
+    downloadPaper = Signal(str)
+    promoteReference = Signal(str, int)
+    batchAnalyze = Signal(str)
     discovery_enabled = False
+    download_enabled = False
 
     def __init__(self):
         super().__init__()
@@ -231,7 +235,13 @@ class Inspector(QWidget):
         flow.addWidget(label("B 引用了 A", 13, True, GREEN))
         flow.addStretch()
         self.add(arrow, 4)
-        self.add(paper_title("B", self.target.title), 17)
+        self.add(paper_title("B", self.target.title), 8)
+        self.add(
+            label(f"A · {self.source.content_label}    B · {self.target.content_label}", 14, True, GREEN), 12
+        )
+        self.expand.setToolTip("查看引用材料")
+        if self.item["claims"] and not (self.source.has_fulltext and self.target.has_fulltext):
+            self.add(label("历史结果缺少正文支持，请补齐正文后重新分析。", wrap=True), 12)
         self.add(line(), 18)
         if self.item["claims"]:
             for claim in self.item["claims"]:
@@ -241,28 +251,37 @@ class Inspector(QWidget):
             self.add(heading("引用原文", "book"), 12)
             self.add(label(p["section"], 14, True, GRAY, True), 7)
             self.add(Quote(p["text"], p.get("citation_marker", "")), 14)
-            if not self.source.paragraphs:
+            if not self.source.has_fulltext:
                 self.add(
                     label(
-                        "目前只有被引论文的题录。导入该文全文后，即可比较两篇论文。",
+                        "请下载或导入被引论文正文。仅有摘要或题录时无法分析引用关系。",
                         14,
                         color=GRAY,
                         wrap=True,
                     ),
                     12,
                 )
+                if self.download_enabled:
+                    dl = button("  在线下载被引论文", "download", style="primary", color="white")
+                    dl.setEnabled(not self.busy)
+                    dl.clicked.connect(lambda: self.downloadPaper.emit(self.source.id))
+                    self.add(dl, 8)
                 upload = button("  导入被引论文", "plus", style="outline", color=GREEN)
                 upload.clicked.connect(self.importFile)
                 self.add(upload, 10)
         if self.item.get("reason"):
             self.add(label(self.item["reason"], color=GRAY, wrap=True), 10)
-        available = bool(self.source.paragraphs and self.target.paragraphs)
+        available = self.source.has_fulltext and self.target.has_fulltext
         if available and self.item["claims"]:
             again = button("重新分析这条引用", style="link")
             again.clicked.connect(self.run)
             self.add(again)
         self.rows.addStretch()
-        self.read_btn.setText("  并排查看原文" if available else "  查看引用上下文")
+        self.read_btn.setText(
+            "  并排查看原文"
+            if available
+            else ("  查看摘要与引文" if self.source.paragraphs else "  查看引用上下文")
+        )
         self.read_btn.setEnabled(True)
         self.expand.setEnabled(True)
         self.run_btn.setVisible(available and not self.item["claims"])
@@ -287,13 +306,24 @@ class Inspector(QWidget):
             ),
             16,
         )
+        if self.download_enabled:
+            if not self.target.has_fulltext:
+                dl_b = button("  在线下载引用方 (B) 全文", "download", style="primary", color="white")
+                dl_b.setEnabled(not self.busy)
+                dl_b.clicked.connect(lambda: self.downloadPaper.emit(self.target.id))
+                self.add(dl_b, 8)
+            if not self.source.has_fulltext:
+                dl_a = button("  在线下载被引方 (A) 全文", "download", style="outline", color=GREEN)
+                dl_a.setEnabled(not self.busy)
+                dl_a.clicked.connect(lambda: self.downloadPaper.emit(self.source.id))
+                self.add(dl_a, 8)
         upload = button("导入 PDF", "plus", style="outline", color=GREEN)
         upload.clicked.connect(self.importFile)
         self.add(upload)
         self.rows.addStretch()
         self.run_btn.hide()
         self.read_btn.setText("  并排查看原文")
-        available = bool(self.source.paragraphs and self.target.paragraphs)
+        available = self.source.has_fulltext and self.target.has_fulltext
         self.read_btn.setEnabled(available)
         self.expand.setEnabled(available)
 
@@ -356,7 +386,8 @@ class Inspector(QWidget):
         self.title.setText("论文详情")
         self.new_body()
         row, bar = box()
-        bar.addWidget(tag("全文" if paper.paragraphs else "题录"))
+        status_tag = paper.content_label
+        bar.addWidget(tag(status_tag))
         bar.addStretch()
         star = button("已收藏" if favorite else "收藏", "bookmark", size=16, color=GREEN)
         star.setCheckable(True)
@@ -365,8 +396,20 @@ class Inspector(QWidget):
         bar.addWidget(star)
         self.add(row, 10)
         self.add(label(paper.title, 20, True, wrap=True), 9)
-        self.add(label(authors(paper), color=GRAY, wrap=True), 18)
-        if not paper.paragraphs:
+        meta_line = "   ·   ".join(filter(None, [authors(paper), paper.external_id]))
+        self.add(label(meta_line, color=GRAY, wrap=True), 18)
+        if not paper.has_fulltext:
+            if self.download_enabled:
+                dl = button(
+                    "  在线下载全文",
+                    "download",
+                    "优先从 arXiv 与开放获取库下载 PDF 并自动入库",
+                    "primary",
+                    color="white",
+                )
+                dl.setEnabled(not self.busy)
+                dl.clicked.connect(lambda: self.downloadPaper.emit(paper.id))
+                self.add(dl, 8)
             upload = button("  导入全文 PDF", "plus", style="outline", color=GREEN)
             upload.clicked.connect(self.importFile)
             self.add(upload, 18)
@@ -374,16 +417,50 @@ class Inspector(QWidget):
             edges = [e for e in library.edges if (e.target if upstream else e.source) == paper.id]
             self.add(line(), 13)
             group = heading(f"{title}  ·  {len(edges)}")
-            if upstream and self.discovery_enabled:
-                more = button("在线查找", style="link")
+            if upstream and (self.discovery_enabled or bool(paper.references)):
+                more = button(
+                    "在线查找",
+                    tip="读取本文末尾全部 References（未下载时先自动下载 PDF），用内置 API 精选前 15 篇上图，其余缓存至引用库",
+                    style="link",
+                )
+                more.setEnabled(not self.busy)
                 more.clicked.connect(lambda: self.discover.emit("references", paper.id))
                 group.layout().addWidget(more)
             self.add(group, 10)
+            if upstream and paper.has_fulltext:
+                ready_edges = [
+                    e
+                    for e in edges
+                    if e.items and e.source in library.papers and library.papers[e.source].has_fulltext
+                ]
+                pending_analysis = [e for e in ready_edges if not any(i.get("claims") for i in e.items)]
+                target_count = len(pending_analysis) or len(ready_edges)
+                if ready_edges:
+                    btn_label = (
+                        f"  一键通读并深度分析引用 ({len(pending_analysis)} 篇待分析)"
+                        if pending_analysis
+                        else f"  重新批量分析全部就绪引用 ({target_count} 篇)"
+                    )
+                    batch_btn = button(
+                        btn_label,
+                        tip="进入 Part 2：依次通读各篇可读/已下载参考文献生成笔记，并回查主论文分析具体借鉴关系与更新地图",
+                        style="primary",
+                        color="white",
+                    )
+                    batch_btn.setEnabled(not self.busy)
+                    batch_btn.clicked.connect(lambda: self.batchAnalyze.emit(paper.id))
+                    self.add(batch_btn, 12)
             for edge in edges:
                 other = library.papers[edge.source if upstream else edge.target]
                 row, bar = box(gap=5)
                 bar.addWidget(
-                    label(("" if edge.items else "待核对 · ") + other.title, 15, True, wrap=True), 1
+                    label(
+                        ("" if edge.items else "待核对 · ") + other.content_label + " · " + other.title,
+                        15,
+                        True,
+                        wrap=True,
+                    ),
+                    1,
                 )
                 link = button(symbol="forward", tip="查看引用关系", color=GREEN)
                 link.clicked.connect(lambda checked, e=edge: self.select.emit((e.source, e.target)))
@@ -392,10 +469,67 @@ class Inspector(QWidget):
                 self.add(label(authors(other), 13, color=GRAY, wrap=True), 13)
             if not edges:
                 self.add(label("本地文献库暂无记录", 13, color=GRAY), 13)
+            if upstream and paper.reference_pool:
+                self._render_reference_pool(paper)
         self.rows.addStretch()
-        self.read_btn.setText("  阅读原文")
+        self.read_btn.setText("  " + paper.read_label)
+        self.expand.setToolTip(paper.read_label)
         self.read_btn.setEnabled(bool(paper.paragraphs))
         self.expand.setEnabled(bool(paper.paragraphs))
         self.run_btn.show()
         self.run_btn.setEnabled(True)
         self.run_btn.setText("聚焦这篇论文")
+
+    def _render_reference_pool(self, paper):
+        pool = paper.reference_pool
+        pool_head = heading(f"缓存引用库（未上图）  ·  {len(pool)}")
+        toggle = button("展开", style="link", color=GREEN)
+        pool_head.layout().addWidget(toggle)
+        self.add(pool_head, 6)
+
+        container, col = box(True, 8, (0, 2, 0, 8))
+        col.addWidget(
+            label(
+                "以下为本文末尾 References 中其余已缓存文献，暂不放入地图以保持拓扑清晰；点击“+ 上图”可按需加入地图。",
+                12,
+                color=GRAY,
+                wrap=True,
+            )
+        )
+        for entry in pool:
+            item_box, item_col = box(True, 3, (10, 8, 10, 8), name="poolcard")
+            top_row, top_bar = box(gap=6)
+            marker = str(entry.get("marker_label") or entry.get("index") or "")
+            prefix_tag = f"[{marker}] " if marker else ""
+            title_txt = prefix_tag + str(entry.get("title") or entry.get("raw_text") or "未命名参考文献")
+            top_bar.addWidget(label(title_txt, 13, True, wrap=True), 1)
+            idx_val = int(entry.get("index") or 0)
+            add_btn = button(
+                "+ 上图", tip="将该参考文献移入当前地图并建立引用连线", style="link", color=GREEN
+            )
+            add_btn.setEnabled(not self.busy)
+            add_btn.clicked.connect(
+                lambda _checked=False, pid=paper.id, r_idx=idx_val: self.promoteReference.emit(pid, r_idx)
+            )
+            top_bar.addWidget(add_btn)
+            item_col.addWidget(top_row)
+
+            sub_parts = [
+                str(entry.get("author") or ""),
+                str(entry.get("year") or ""),
+                str(entry.get("reason") or ""),
+            ]
+            sub_text = " · ".join(p for p in sub_parts if p)
+            if sub_text:
+                item_col.addWidget(label(sub_text, 12, color=GRAY, wrap=True))
+            col.addWidget(item_box)
+
+        container.hide()
+
+        def flip():
+            hidden = container.isHidden()
+            container.setVisible(hidden)
+            toggle.setText("收起" if hidden else "展开")
+
+        toggle.clicked.connect(flip)
+        self.add(container, 10)

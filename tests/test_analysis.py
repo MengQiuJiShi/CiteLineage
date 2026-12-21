@@ -20,6 +20,17 @@ def response(data, reason="stop"):
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_preview_never_reaches_model(self):
+        preview = Paper("a", "Preview", "", "", [], path="legacy.pdf")
+        body = Paper("b", "Body", "", "", [{"id": "B:p1:1", "section": "Methods", "text": "Body"}])
+        with patch("citelineage.desktop.analysis.ChatClient") as api:
+            for section in ("Online Abstract & Overview", "Abstract", "摘要"):
+                preview.paragraphs = [{"id": "B:p1:1", "section": section, "text": "Preview only"}]
+                for source, target in [(preview, body), (body, preview)]:
+                    with self.assertRaisesRegex(ValueError, "仅摘要"):
+                        analyze(source, target, [], "test", Path("."), lambda msg: None)
+            api.assert_not_called()
+
     def test_marker_and_equation(self):
         marker = find_citation_marker(["[4] Smith. A model of reading. 2019."], "a model of reading")
         self.assertFalse(mentions_paper("See equation (4).", marker))
@@ -47,6 +58,13 @@ class AnalysisTests(unittest.TestCase):
         b = {"id": "B:p3:1", "text": "We use their method [2].", "section": "Experiment"}
         source = Paper("a", "Original", "", "", [a])
         target = Paper("b", "Follow up", "", "", [b])
+        source.paragraphs.append({**a, "id": "B:p2:2", "text": "Source appendix sentinel"})
+        target.paragraphs.extend(
+            [
+                {**b, "id": "B:p4:2", "text": "Neighbor sentinel"},
+                {**b, "id": "B:p5:3", "text": "Distant sentinel"},
+            ]
+        )
         items = [{"paragraph": {**b, "citation_marker": "2"}, "claims": [], "reason": ""}]
         notes = {"notes": [{"point": "方法", "ids": ["A:p1:1"]}]}
         missing = {"items": [{"target": b["id"], "claims": [], "reason": "补查"}]}
@@ -69,5 +87,10 @@ class AnalysisTests(unittest.TestCase):
                 result = analyze(source, target, items, "temporary", Path(folder), lambda msg: None)
                 self.assertEqual(result[0]["claims"][0]["evidence"][0]["section"], "Methods")
             self.assertEqual(api.call_count, 6)
+            first, expanded = [call.args[0].data.decode() for call in api.call_args_list[1:3]]
+            self.assertIn("Source appendix sentinel", first)
+            self.assertIn("Neighbor sentinel", first)
+            self.assertNotIn("Distant sentinel", first)
+            self.assertIn("Distant sentinel", expanded)
             self.assertEqual(a["id"], "B:p1:1")
             self.assertNotIn("temporary", next(Path(folder).glob("*.json")).read_text(encoding="utf-8"))

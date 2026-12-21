@@ -26,43 +26,606 @@ def matching_key(text):
     return " ".join(words)
 
 
+_BOLD_FONT_RE = re.compile(r"(?i)(?:bold|medi|demi|heavy|black|cmbx|linbiolinumtb)")
+_MARGIN_COUNTER_RE = re.compile(r"^(?:\d+:\d+\s*[•·|\-–—]|\S.*?\s[•·|\-–—]\s*\d+:\d+)$")
+_MASTHEAD_RE = re.compile(
+    r"(?i)^(?:ACM|IEEE)\s+Trans(?:actions)?\.?\s+[A-Za-z. &]+,\s*Vol\.\s*\d+.*?\bPublication\s+date\b"
+)
+_POST_REF_HEADING_RE = re.compile(
+    r"(?i)^(?:appendix|appendices|supplementary(?:\s+material|\s+information)?|"
+    r"acknowledg?ments?|author\s+biograph(?:y|ies)|附录|致谢|补充材料)\b"
+)
+_LETTER_APPENDIX_RE = re.compile(r"^[A-Z](?:\.\d+)*\s+[A-Z][A-Za-z0-9\s\-:]{3,80}$")
+_REF_NOISE_BLOCK_RE = re.compile(
+    r"(?i)^(?:(?:Fig\.?|Figure|Table|Tab\.?|Algorithm)\s*\d+[.:)\s]|(?:图|表)\s*\d+\s*[:.： ]|"
+    r"©\s*\d{4}|Copyright\s+©?|Permission to make digital or hard copies|"
+    r"Received\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\b)"
+)
+
+
+def _margin_signature(text: str) -> str:
+    return re.sub(r"\d+", "#", matching_key(text)).strip()
+
+
+_REF_HEADING_RE = re.compile(
+    r"(?i)^(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.)]?\s+)?"
+    r"(?:references(?:\s+and\s+notes)?|bibliography|literature\s+cited|works\s+cited|参\s*考\s*文\s*献)$"
+)
+_REF_INLINE_RE = re.compile(
+    r"(?i)^(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.)]?\s+)?"
+    r"(?:references|bibliography|参\s*考\s*文\s*献)\s+(?=\[\d+\]|1[.)]\s)"
+)
+_DIAGRAM_FRAGMENT_RE = re.compile(
+    r"(?i)^(?:\([a-z0-9]{1,2}\)\s*\S.{0,28}|[\d.\s±×%/+\-msdBpsFPSkHzMHzGHz]+)$"
+)
+
+
+def _join_ref_lines(lines: list[str]) -> str:
+    if not lines:
+        return ""
+    merged = lines[0]
+    for nxt in lines[1:]:
+        if merged.endswith("-") and nxt and nxt[0].islower() and not merged.endswith("--"):
+            merged = merged[:-1] + nxt
+        else:
+            merged = merged + " " + nxt
+    return " ".join(merged.split()).strip()
+
+
+def _is_plausible_ref_entry(text: str) -> bool:
+    """剔除浮动插图内的孤立标签词（如 'Ours'、'Ground Truth'、'(a) Input'、纯数值表项）。"""
+    cleaned = text.strip()
+    if not cleaned or _REF_NOISE_BLOCK_RE.match(cleaned) or _MASTHEAD_RE.match(cleaned):
+        return False
+    if _DIAGRAM_FRAGMENT_RE.match(cleaned):
+        return False
+    words = re.findall(r"[A-Za-z\u4e00-\u9fff]{2,}", cleaned)
+    has_year = bool(re.search(r"\b(?:18|19|20)\d{2}[a-z]?\b", cleaned))
+    has_num_tag = bool(re.match(r"^(?:\[\d{1,3}\]|\d{1,3}[.)])\s+\S", cleaned))
+    has_link = bool(re.search(r"(?i)(?:https?://|doi\s*:|10\.\d{4,9}/|arxiv\s*:)", cleaned))
+    if len(words) < 3 and not (has_num_tag and len(words) >= 2) and not has_link:
+        return False
+    if len(cleaned) < 22 and not has_num_tag and not has_year and not has_link:
+        return False
+    return True
+
+
+def extract_reference_entries(pdf) -> list[str]:
+    """利用双栏坐标排序、图注区域剔除、编号序列与悬挂缩进 x0 几何特征，1:1 还原 PDF 末尾的参考文献条目。"""
+    page_records: list[tuple[int, float, float, list[dict], list[tuple[float, float, float, float]]]] = []
+    margin_pages: dict[str, set[int]] = {}
+
+    with pymupdf.open(pdf) as document:
+        total_pages = document.page_count
+        for page in document:
+            page_no = page.number + 1
+            page_w = float(page.rect.width or 612.0)
+            page_h = float(page.rect.height or 792.0)
+            page_data = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)
+            image_boxes: list[tuple[float, float, float, float]] = []
+            raw_lines: list[dict] = []
+
+            for block in page_data["blocks"]:
+                b_bbox = tuple(float(v) for v in (block.get("bbox") or (0, 0, 0, 0)))
+                if block.get("type", 0) != 0:
+                    image_boxes.append(b_bbox)
+                    continue
+                block_first_text = ""
+                block_lines_tmp: list[dict] = []
+                for line in block.get("lines", []):
+                    if line["dir"][0] <= 0.9:
+                        continue
+                    spans = [s for s in line.get("spans", []) if s.get("text", "").strip()]
+                    if not spans:
+                        continue
+                    # PyMuPDF 会把双栏同基线对齐的左右两栏文字合并进同一个 line["spans"]，按栏间水平跨度拆回独立行
+                    span_groups: list[list[dict]] = [[spans[0]]]
+                    for sp in spans[1:]:
+                        prev_sp = span_groups[-1][-1]
+                        prev_x1 = float((prev_sp.get("bbox") or (0, 0, 0, 0))[2])
+                        cur_x0 = float((sp.get("bbox") or (0, 0, 0, 0))[0])
+                        if cur_x0 >= page_w * 0.44 and prev_x1 <= page_w * 0.52 and (cur_x0 - prev_x1) > 16.0:
+                            span_groups.append([sp])
+                        else:
+                            span_groups[-1].append(sp)
+
+                    for grp in span_groups:
+                        raw_txt = unicodedata.normalize("NFKC", " ".join(s["text"].strip() for s in grp))
+                        txt = " ".join(raw_txt.split()).strip()
+                        if not txt:
+                            continue
+                        if not block_first_text:
+                            block_first_text = txt
+                        gx0 = min(float((s.get("bbox") or b_bbox)[0]) for s in grp)
+                        gy0 = min(float((s.get("bbox") or b_bbox)[1]) for s in grp)
+                        gx1 = max(float((s.get("bbox") or b_bbox)[2]) for s in grp)
+                        gy1 = max(float((s.get("bbox") or b_bbox)[3]) for s in grp)
+                        in_margin = (
+                            total_pages >= 3
+                            and len(txt) <= 210
+                            and (gy1 <= page_h * 0.115 or gy0 >= page_h * 0.885)
+                        )
+                        if in_margin:
+                            sig = _margin_signature(txt)
+                            if sig:
+                                margin_pages.setdefault(sig, set()).add(page_no)
+                        font_name = str(grp[0].get("font") or "")
+                        is_bold = bool(grp[0]["flags"] & pymupdf.TEXT_FONT_BOLD) or bool(
+                            _BOLD_FONT_RE.search(font_name)
+                        )
+                        block_lines_tmp.append(
+                            {
+                                "page": page_no,
+                                "x0": gx0,
+                                "y0": gy0,
+                                "x1": gx1,
+                                "y1": gy1,
+                                "text": txt,
+                                "size": max(float(s["size"]) for s in grp),
+                                "bold": is_bold,
+                                "in_margin": in_margin,
+                                "is_caption_block": bool(_REF_NOISE_BLOCK_RE.match(block_first_text)),
+                            }
+                        )
+                if block_lines_tmp and block_lines_tmp[0]["is_caption_block"]:
+                    # 整个图注/表注块及其上方紧邻的插图框标记为非正文区域
+                    cy0 = min(item["y0"] for item in block_lines_tmp)
+                    cy1 = max(item["y1"] for item in block_lines_tmp)
+                    cx0 = min(item["x0"] for item in block_lines_tmp)
+                    cx1 = max(item["x1"] for item in block_lines_tmp)
+                    image_boxes.append((cx0, cy0, cx1, cy1))
+                    continue
+                raw_lines.extend(block_lines_tmp)
+
+            page_records.append((page_no, page_w, page_h, raw_lines, image_boxes))
+
+    repeated_margins = {sig for sig, pages in margin_pages.items() if len(pages) >= 2}
+    ordered_lines: list[dict] = []
+
+    for page_no, page_w, _page_h, raw_lines, image_boxes in page_records:
+        filtered: list[dict] = []
+        for item in raw_lines:
+            txt = item["text"]
+            if txt == str(page_no):
+                continue
+            if item["in_margin"] and (
+                _margin_signature(txt) in repeated_margins
+                or _MARGIN_COUNTER_RE.match(txt)
+                or _MASTHEAD_RE.match(txt)
+            ):
+                continue
+            if _REF_NOISE_BLOCK_RE.match(txt) or _MASTHEAD_RE.match(txt):
+                continue
+            # 跳过落在图像/图注包围盒内部的插图文字
+            ym = (item["y0"] + item["y1"]) * 0.5
+            xm = (item["x0"] + item["x1"]) * 0.5
+            if any(
+                bx0 - 4 <= xm <= bx1 + 4 and by0 - 4 <= ym <= by1 + 4 for bx0, by0, bx1, by1 in image_boxes
+            ):
+                continue
+            filtered.append(item)
+
+        if not filtered:
+            continue
+
+        right_starts = [ln for ln in filtered if page_w * 0.45 <= ln["x0"] <= page_w * 0.72]
+        left_starts = [ln for ln in filtered if ln["x0"] < page_w * 0.35]
+        is_two_col = len(right_starts) >= 3 and len(left_starts) >= 3
+
+        for ln in filtered:
+            has_right_peer = is_two_col and any(
+                r is not ln and abs(r["y0"] - ln["y0"]) <= 12.0 for r in right_starts
+            )
+            if not is_two_col or (
+                not has_right_peer and ln["x0"] < page_w * 0.35 and ln["x1"] > page_w * 0.76
+            ):
+                ln["col"] = 0
+            elif ln["x0"] >= page_w * 0.45:
+                ln["col"] = 2
+            else:
+                ln["col"] = 1
+
+        # 按跨栏通栏标题分段，在每个双栏区内部严格按“左栏自顶向下 → 右栏自顶向下”排序，仅合并间距 <= 24pt 的同行片段
+        def coalesce_column(col_lines: list[dict]) -> list[dict]:
+            if not col_lines:
+                return []
+            col_lines.sort(key=lambda row: (row["y0"], row["x0"]))
+            merged_rows: list[dict] = [dict(col_lines[0])]
+            for cur in col_lines[1:]:
+                prev = merged_rows[-1]
+                prev_ym = (prev["y0"] + prev["y1"]) * 0.5
+                cur_ym = (cur["y0"] + cur["y1"]) * 0.5
+                left_item, right_item = (prev, cur) if prev["x0"] <= cur["x0"] else (cur, prev)
+                horiz_gap = right_item["x0"] - left_item["x1"]
+                if abs(cur_ym - prev_ym) <= 3.2 and horiz_gap <= 24.0:
+                    prev["text"] = f"{left_item['text']} {right_item['text']}".strip()
+                    prev["x0"] = min(prev["x0"], cur["x0"])
+                    prev["x1"] = max(prev["x1"], cur["x1"])
+                    prev["y0"] = min(prev["y0"], cur["y0"])
+                    prev["y1"] = max(prev["y1"], cur["y1"])
+                    prev["size"] = max(prev["size"], cur["size"])
+                    prev["bold"] = prev["bold"] or cur["bold"]
+                else:
+                    merged_rows.append(dict(cur))
+            return merged_rows
+
+        if not is_two_col:
+            ordered_lines.extend(coalesce_column(filtered))
+        else:
+            spanning = sorted([ln for ln in filtered if ln["col"] == 0], key=lambda r: r["y0"])
+            band_tops = [-1.0] + [sp["y1"] for sp in spanning]
+            band_bots = [sp["y0"] for sp in spanning] + [1e9]
+            for idx_band in range(len(band_tops)):
+                y_lo, y_hi = band_tops[idx_band], band_bots[idx_band]
+                left_band = [
+                    ln for ln in filtered if ln["col"] == 1 and y_lo <= (ln["y0"] + ln["y1"]) * 0.5 < y_hi
+                ]
+                right_band = [
+                    ln for ln in filtered if ln["col"] == 2 and y_lo <= (ln["y0"] + ln["y1"]) * 0.5 < y_hi
+                ]
+                ordered_lines.extend(coalesce_column(left_band))
+                ordered_lines.extend(coalesce_column(right_band))
+                if idx_band < len(spanning):
+                    ordered_lines.append(dict(spanning[idx_band]))
+
+    # 截取 References 起始行至附录/致谢起始行之间的行序列
+    ref_lines: list[dict] = []
+    in_refs = False
+    ref_sizes: list[float] = []
+    for ln in ordered_lines:
+        text = ln["text"]
+        if _REF_HEADING_RE.fullmatch(text):
+            in_refs = True
+            continue
+        if not in_refs and (inline := _REF_INLINE_RE.match(text)):
+            in_refs = True
+            tail = text[inline.end() :].strip()
+            if tail:
+                copied = dict(ln)
+                copied["text"] = tail
+                ref_lines.append(copied)
+                ref_sizes.append(ln["size"])
+            continue
+        if not in_refs:
+            continue
+
+        base_sz = sum(ref_sizes[:10]) / len(ref_sizes[:10]) if ref_sizes else ln["size"]
+        is_post_heading = len(text) <= 95 and (
+            (
+                _POST_REF_HEADING_RE.match(text)
+                and (ln["bold"] or ln["size"] >= base_sz + 0.6 or not text.endswith("."))
+            )
+            or (
+                "," not in text
+                and not text.endswith(".")
+                and _LETTER_APPENDIX_RE.match(text)
+                and (ln["bold"] or ln["size"] >= base_sz + 0.8)
+            )
+        )
+        if is_post_heading:
+            break
+        # 剔除字号明显异常（如插图内微型标注字号）且极短的孤立词
+        if ref_sizes and ln["size"] < base_sz - 1.5 and len(text) < 28:
+            continue
+        if _DIAGRAM_FRAGMENT_RE.match(text):
+            continue
+        ref_lines.append(ln)
+        if len(ref_sizes) < 16 and len(text) >= 30:
+            ref_sizes.append(ln["size"])
+
+    if not ref_lines:
+        return []
+
+    # 物理切分策略 A：方括号编号 [1]..[N]
+    bracket_starters = [i for i, ln in enumerate(ref_lines) if re.match(r"^\[\d{1,3}\]\s*\S", ln["text"])]
+    if len(bracket_starters) >= 2 or (
+        len(bracket_starters) == 1 and ref_lines[bracket_starters[0]]["text"].startswith("[1]")
+    ):
+        joined_all = "\n".join(ln["text"] for ln in ref_lines)
+        hits = list(re.finditer(r"(?:^|(?<=\s)|(?<=[.;]))\[(\d{1,3})\]\s*", joined_all))
+        marks: list[tuple[int, int, int]] = []
+        last_n = 0
+        for m in hits:
+            n = int(m.group(1))
+            if not (1 <= n <= 600):
+                continue
+            if not marks and n <= 3:
+                marks.append((n, m.start(), m.end()))
+                last_n = n
+            elif marks and 0 < n - last_n <= 15:
+                marks.append((n, m.start(), m.end()))
+                last_n = n
+        entries = []
+        for idx, (n, _s, c_start) in enumerate(marks):
+            c_end = marks[idx + 1][1] if idx + 1 < len(marks) else len(joined_all)
+            body = _join_ref_lines(joined_all[c_start:c_end].splitlines())
+            if body:
+                entries.append(f"[{n}] {body}")
+        return [e for e in entries if _is_plausible_ref_entry(e)]
+
+    # 物理切分策略 B：数字点号编号 1. .. N. / 1) .. N)
+    dot_marks: list[tuple[int, int]] = []
+    last_n = 0
+    for i, ln in enumerate(ref_lines):
+        m = re.match(r"^(\d{1,3})([.)])\s+(?=[A-Z\u4e00-\u9fff\"“])", ln["text"])
+        if not m:
+            continue
+        n = int(m.group(1))
+        if not (1 <= n <= 600):
+            continue
+        if not dot_marks and n <= 3:
+            dot_marks.append((i, n))
+            last_n = n
+        elif dot_marks and 0 < n - last_n <= 15:
+            dot_marks.append((i, n))
+            last_n = n
+
+    if len(dot_marks) >= 2 or (len(dot_marks) == 1 and dot_marks[0][1] == 1):
+        entries = []
+        for idx, (line_idx, _n) in enumerate(dot_marks):
+            end_line = dot_marks[idx + 1][0] if idx + 1 < len(dot_marks) else len(ref_lines)
+            chunk_text = _join_ref_lines([ln["text"] for ln in ref_lines[line_idx:end_line]])
+            if chunk_text:
+                entries.append(chunk_text)
+        return [e for e in entries if _is_plausible_ref_entry(e)]
+
+    # 物理切分策略 C：无编号悬挂缩进（x0 几何特征）+ 行距跳变特征
+    col_x0s: dict[tuple[int, int], list[float]] = {}
+    for ln in ref_lines:
+        if len(ln["text"]) >= 18:
+            col_x0s.setdefault((ln["page"], ln["col"]), []).append(ln["x0"])
+
+    col_head_x: dict[tuple[int, int], float] = {}
+    indented_count = 0
+    measured_count = 0
+    for key, xs in col_x0s.items():
+        xs_sorted = sorted(xs)
+        anchor = xs_sorted[max(0, int(len(xs_sorted) * 0.08))]
+        head_x = min(x for x in xs_sorted if x >= anchor - 3.0)
+        col_head_x[key] = head_x
+        for x in xs:
+            measured_count += 1
+            if x >= head_x + 4.2:
+                indented_count += 1
+
+    has_hanging_indent = measured_count >= 4 and (indented_count / measured_count) >= 0.22
+
+    # 统计同栏正常相邻行的垂直行距中位数
+    dys = [
+        ref_lines[i]["y0"] - ref_lines[i - 1]["y0"]
+        for i in range(1, len(ref_lines))
+        if ref_lines[i]["page"] == ref_lines[i - 1]["page"]
+        and ref_lines[i]["col"] == ref_lines[i - 1]["col"]
+        and 4.0 <= (ref_lines[i]["y0"] - ref_lines[i - 1]["y0"]) <= 30.0
+    ]
+    dys.sort()
+    median_dy = dys[len(dys) // 2] if dys else 11.0
+
+    grouped: list[list[str]] = []
+    for i, ln in enumerate(ref_lines):
+        txt = ln["text"]
+        if not grouped:
+            grouped.append([txt])
+            continue
+        prev_ln = ref_lines[i - 1]
+        prev_txt = grouped[-1][-1]
+        head_x = col_head_x.get((ln["page"], ln["col"]), ln["x0"])
+        is_url_cont = bool(re.match(r"(?i)^(?:https?://|doi\s*:|www\.|10\.\d{4,9}/)", txt))
+        prev_hyphen = prev_txt.endswith("-")
+
+        if has_hanging_indent:
+            is_flush_left = ln["x0"] <= head_x + 3.4
+            prev_complete = not prev_hyphen and (
+                prev_txt.endswith((".", "!", "?"))
+                or bool(re.search(r"(?:\d|pages|pp\.?|[a-f0-9]{6,}|/)\s*$", prev_txt, re.I))
+            )
+            if is_flush_left and not is_url_cont and prev_complete:
+                grouped.append([txt])
+            else:
+                grouped[-1].append(txt)
+        else:
+            same_col = ln["page"] == prev_ln["page"] and ln["col"] == prev_ln["col"]
+            big_gap = same_col and (ln["y0"] - prev_ln["y0"]) > median_dy * 1.34
+            has_prev_year = bool(re.search(r"\b(?:19|20)\d{2}[a-z]?\b", " ".join(grouped[-1])))
+            looks_author_start = bool(
+                re.match(r"^[A-Z][a-zA-Z'\-]+(?:,\s*|\s+[A-Z])", txt)
+                and not re.match(r"(?i)^(?:In\s+|Proc\.|ACM\s+|IEEE\s+|Vol\.|pp\.|Pages\s)", txt)
+            )
+            if (
+                not is_url_cont
+                and not prev_hyphen
+                and (big_gap or (prev_txt.endswith(".") and has_prev_year and looks_author_start))
+            ):
+                grouped.append([txt])
+            else:
+                grouped[-1].append(txt)
+
+    entries = [_join_ref_lines(g) for g in grouped]
+    return [e for e in entries if _is_plausible_ref_entry(e)]
+
+
 # 第三步：把 PDF 拆成文本块。文本块是排版单元，通常对应一个段落。
 def read_blocks(pdf):
-    blocks = []
+    page_groups: list[tuple[int, float, list[dict]]] = []
+    margin_pages: dict[str, set[int]] = {}
     # with 会在读取结束后自动关闭 PDF。
     with pymupdf.open(pdf) as document:
+        total_pages = document.page_count
         for page in document:
-            # 按页面原有的文本顺序读取。一个块有多行，一行可能含多段不同字体的字。
+            page_no = page.number + 1
+            page_w = float(page.rect.width or 612.0)
+            page_h = float(page.rect.height or 792.0)
             page_data = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)
+            page_items: list[dict] = []
+
             for block in page_data["blocks"]:
-                lines = []
-                spans = []
+                if block.get("type", 0) != 0:
+                    continue
+                b_bbox = block.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+                col_buckets: dict[
+                    int, tuple[list[str], list[dict], list[float], list[float], list[float], list[float]]
+                ] = {}
+
                 for line in block.get("lines", []):
                     # 只保留接近水平、从左向右排版的行，排除页面边缘的竖排水印。
                     if line["dir"][0] <= 0.9:
                         continue
-                    line_text = ""
-                    for span in line["spans"]:
-                        line_text += span["text"]
-                        if span["text"].strip():
-                            spans.append(span)
-                    lines.append(line_text)
-                if not spans:
-                    continue
+                    spans = [s for s in line.get("spans", []) if s.get("text", "").strip()]
+                    if not spans:
+                        continue
+                    # 拆分 PyMuPDF 在双栏同基线对齐时误合并到同一行的左右栏 spans
+                    span_groups: list[list[dict]] = [[spans[0]]]
+                    for sp in spans[1:]:
+                        prev_sp = span_groups[-1][-1]
+                        prev_x1 = float((prev_sp.get("bbox") or (0, 0, 0, 0))[2])
+                        cur_x0 = float((sp.get("bbox") or (0, 0, 0, 0))[0])
+                        if cur_x0 >= page_w * 0.44 and prev_x1 <= page_w * 0.52 and (cur_x0 - prev_x1) > 16.0:
+                            span_groups.append([sp])
+                        else:
+                            span_groups[-1].append(sp)
 
-                # 收集字号和粗体信息，下一步用它们识别论文标题和章节。
-                # PyMuPDF 页码从 0 开始，所以存入段落 ID 前先加 1。
-                blocks.append(
-                    {
-                        "page": page.number + 1,
-                        "text": clean_text("\n".join(lines)),
-                        "size": max(span["size"] for span in spans),
-                        "bold": bool(spans[0]["flags"] & pymupdf.TEXT_FONT_BOLD),
-                    }
+                    for grp_idx, grp in enumerate(span_groups):
+                        line_txt = "".join(s["text"] for s in grp)
+                        gx0 = min(float((s.get("bbox") or b_bbox)[0]) for s in grp)
+                        gy0 = min(float((s.get("bbox") or b_bbox)[1]) for s in grp)
+                        gx1 = max(float((s.get("bbox") or b_bbox)[2]) for s in grp)
+                        gy1 = max(float((s.get("bbox") or b_bbox)[3]) for s in grp)
+                        bucket_key = (
+                            2 if (len(span_groups) > 1 and grp_idx > 0) or gx0 >= page_w * 0.47 else 1
+                        )
+                        entry = col_buckets.setdefault(bucket_key, ([], [], [], [], [], []))
+                        entry[0].append(line_txt)
+                        entry[1].extend(grp)
+                        entry[2].append(gx0)
+                        entry[3].append(gy0)
+                        entry[4].append(gx1)
+                        entry[5].append(gy1)
+
+                for _bkey, (lines_txt, b_spans, xs0, ys0, xs1, ys1) in col_buckets.items():
+                    if not b_spans:
+                        continue
+                    cleaned = clean_text("\n".join(lines_txt))
+                    if not cleaned:
+                        continue
+                    bx0, by0, bx1, by1 = min(xs0), min(ys0), max(xs1), max(ys1)
+                    in_margin = (
+                        total_pages >= 3
+                        and len(cleaned) <= 210
+                        and (by1 <= page_h * 0.115 or by0 >= page_h * 0.885)
+                    )
+                    if in_margin:
+                        sig = _margin_signature(cleaned)
+                        if sig:
+                            margin_pages.setdefault(sig, set()).add(page_no)
+                    font_name = str(b_spans[0].get("font") or "")
+                    is_bold = bool(b_spans[0]["flags"] & pymupdf.TEXT_FONT_BOLD) or bool(
+                        _BOLD_FONT_RE.search(font_name)
+                    )
+                    page_items.append(
+                        {
+                            "page": page_no,
+                            "text": cleaned,
+                            "size": max(float(s["size"]) for s in b_spans),
+                            "bold": is_bold,
+                            "in_margin": in_margin,
+                            "x0": bx0,
+                            "y0": by0,
+                            "x1": bx1,
+                            "y1": by1,
+                        }
+                    )
+            page_groups.append((page_no, page_w, page_items))
+
+    repeated_margins = {sig for sig, pages in margin_pages.items() if len(pages) >= 2}
+    blocks = []
+    for _page_no, page_w, page_items in page_groups:
+        kept: list[dict] = []
+        for item in page_items:
+            txt = item["text"]
+            if item["in_margin"] and (
+                _margin_signature(txt) in repeated_margins
+                or _MARGIN_COUNTER_RE.match(txt)
+                or _MASTHEAD_RE.match(txt)
+            ):
+                continue
+            kept.append(item)
+
+        right_cols = [b for b in kept if page_w * 0.45 <= b["x0"] <= page_w * 0.75]
+        left_cols = [b for b in kept if b["x0"] < page_w * 0.35]
+        is_two_col = len(right_cols) >= 2 and len(left_cols) >= 2
+
+        if is_two_col:
+            for b in kept:
+                has_right_peer = any(
+                    r is not b and not (r["y1"] < b["y0"] - 4.0 or r["y0"] > b["y1"] + 4.0)
+                    for r in right_cols
                 )
+                if not has_right_peer and b["x0"] < page_w * 0.35 and b["x1"] > page_w * 0.72:
+                    b["col"] = 0
+                elif b["x0"] >= page_w * 0.45:
+                    b["col"] = 2
+                else:
+                    b["col"] = 1
+
+            spanning = sorted([b for b in kept if b["col"] == 0], key=lambda row: row["y0"])
+            band_tops = [-1.0] + [sp["y1"] for sp in spanning]
+            band_bots = [sp["y0"] for sp in spanning] + [1e9]
+            ordered_page: list[dict] = []
+            for idx_b in range(len(band_tops)):
+                ylo, yhi = band_tops[idx_b], band_bots[idx_b]
+                l_band = sorted(
+                    [b for b in kept if b["col"] == 1 and ylo <= (b["y0"] + b["y1"]) * 0.5 < yhi],
+                    key=lambda row: (row["y0"], row["x0"]),
+                )
+                r_band = sorted(
+                    [b for b in kept if b["col"] == 2 and ylo <= (b["y0"] + b["y1"]) * 0.5 < yhi],
+                    key=lambda row: (row["y0"], row["x0"]),
+                )
+                ordered_page.extend(l_band)
+                ordered_page.extend(r_band)
+                if idx_b < len(spanning):
+                    ordered_page.append(spanning[idx_b])
+        else:
+            ordered_page = sorted(kept, key=lambda row: (row["y0"], row["x0"]))
+
+        for item in ordered_page:
+            blocks.append(
+                {
+                    "page": item["page"],
+                    "text": item["text"],
+                    "size": item["size"],
+                    "bold": item["bold"],
+                }
+            )
     if not blocks:
         raise ValueError(f"{pdf} 没有可提取的文字，请先进行 OCR。")
     return blocks
+
+
+def _is_body_heading(text: str, block: dict, body_size: float, current_section: str) -> bool:
+    known_heading = re.fullmatch(
+        r"(?i)(?:abstract|introduction|background|related work|preliminaries|methods?|materials and methods|"
+        r"methodology|experiments?|evaluation|results|results and discussion|discussion|conclusions?|"
+        r"limitations|acknowledg?ments?|摘要|引言|相关工作|方法|实验|结果|讨论|结论|致谢)",
+        text,
+    )
+    if known_heading:
+        return True
+    if len(text) < 3 or len(text) > 85 or text.endswith((".", "。", ",", ";", ":", "：", "=", "+", "-")):
+        return False
+    if "|" in text or _REF_NOISE_BLOCK_RE.match(text):
+        return False
+    letters = re.findall(r"[A-Za-z\u4e00-\u9fff]", text)
+    digits = re.findall(r"\d", text)
+    if len(letters) < 3 or len(digits) > len(letters):
+        return False
+    numbered = re.match(r"^(?:\d+(?:\.\d+){0,2}\.?|[IVX]+\.)\s+[A-Z\u4e00-\u9fff]", text)
+    if numbered and block["size"] >= body_size - 0.5:
+        return True
+    # 首页在进入 Abstract/Introduction 前的粗体通常是作者与单位，不作为章节标题
+    if block["page"] == 1 and current_section == "Unknown":
+        return False
+    return bool(block["bold"] and block["size"] >= body_size - 0.15 and len(text) <= 68)
 
 
 # 第四步：从一篇论文中提取标题、正文段落、参考文献。
@@ -73,6 +636,7 @@ def read_paper(pdf, label):
     # 这是根据排版做的推测。遇到有封面的期刊，调试时可以先打印 title 核对。
     front = [block for block in blocks if block["page"] == 1 and len(block["text"]) >= 4]
     title = ""
+    title_block_ids: set[int] = set()
     if front:
         largest = max(block["size"] for block in front)
         for block in front:
@@ -81,39 +645,93 @@ def read_paper(pdf, label):
             if block["size"] < largest - 0.5:
                 break
             title += " " + block["text"]
+            title_block_ids.add(id(block))
+
+    long_sizes = sorted(b["size"] for b in blocks if len(b["text"]) >= 60)
+    body_size = long_sizes[len(long_sizes) // 2] if long_sizes else 10.0
 
     paragraphs = []
     references = []
     section = "Unknown"  # 在找到第一个章节标题前，暂时无法确定章节。
     in_references = False
+    ref_font_sizes: list[float] = []
+    ref_heading = re.compile(
+        r"(?i)^(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.)]?\s+)?"
+        r"(?:references(?:\s+and\s+notes)?|bibliography|literature\s+cited|works\s+cited|参\s*考\s*文\s*献)$"
+    )
+    ref_inline = re.compile(
+        r"(?i)^(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.)]?\s+)?"
+        r"(?:references|bibliography|参\s*考\s*文\s*献)\s+(?=\[\d+\]|1[.)]\s)"
+    )
     for block in blocks:
+        if id(block) in title_block_ids and len(blocks) > 2:
+            continue
         text = block["text"]
         # 读到 References 后，把后面的文本单独存起来，用来找另一篇论文的标题。
-        if re.fullmatch(r"(?i)(?:\d+\.?\s+)?(?:references|bibliography|参考文献)", text):
+        if ref_heading.fullmatch(text):
             in_references = True
             continue
-        # 论文的附录可能排在参考文献之后，恢复正文提取。
-        if in_references and re.match(r"^(?:Appendix\b|附录|[A-Z]\s+[A-Z])", text) and block["bold"]:
-            in_references = False
-        if in_references:
-            references.append(text)
+        if not in_references and (inline := ref_inline.match(text)):
+            in_references = True
+            tail = text[inline.end() :].strip()
+            if tail and not _REF_NOISE_BLOCK_RE.match(tail) and not _MASTHEAD_RE.match(tail):
+                references.append(tail)
+                ref_font_sizes.append(block["size"])
             continue
+        if in_references:
+            ref_base = sum(ref_font_sizes[:8]) / len(ref_font_sizes[:8]) if ref_font_sizes else block["size"]
+            is_appendix_title = len(text) <= 95 and (
+                (
+                    _POST_REF_HEADING_RE.match(text)
+                    and (block["bold"] or block["size"] >= ref_base + 0.6 or not text.endswith("."))
+                )
+                or (
+                    "," not in text
+                    and not text.endswith(".")
+                    and _LETTER_APPENDIX_RE.match(text)
+                    and (block["bold"] or block["size"] >= ref_base + 0.8)
+                )
+            )
+            if is_appendix_title:
+                in_references = False
+            else:
+                if (
+                    text
+                    and text != str(block["page"])
+                    and not _REF_NOISE_BLOCK_RE.match(text)
+                    and not _MASTHEAD_RE.match(text)
+                ):
+                    references.append(text)
+                    if len(ref_font_sizes) < 12:
+                        ref_font_sizes.append(block["size"])
+                continue
 
-        # 章节可能是独立的 Methods，也可能写成 3.2 Attention 或 II. Methods。
-        known_heading = re.fullmatch(
-            r"(?i)(?:abstract|introduction|background|related work|methods?|materials and methods|"
-            r"methodology|results|discussion|conclusions?|摘要|引言|方法|结果|讨论|结论)",
-            text,
-        )
-        numbered = re.match(r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.)\s+[^\W\d_]", text)
-        short_heading = len(text) <= 100 and not text.endswith((".", "。"))
-        if known_heading or (short_heading and (numbered or block["bold"])):
+        if _is_body_heading(text, block, body_size, section):
             section = text
             continue
 
-        # 保留短句、公式和图注，避免通读时漏掉方法细节。只跳过空块和独立页码。
+        # 保留短句、公式和图注，只跳过空块、独立页码及孤立单字符排版残片。
         if not text or text == str(block["page"]):
             continue
+        if len(text) == 1 and not text.isalnum():
+            continue
+
+        # 自动缝合双栏跨栏或跨页时在句子中途被硬切断的同一自然段
+        if (
+            paragraphs
+            and paragraphs[-1]["section"] == section
+            and len(paragraphs[-1]["text"]) >= 45
+            and not paragraphs[-1]["text"].endswith((".", "!", "?", "。", "！", "？", ":", "：", ";"))
+            and text[0].islower()
+            and len(text) >= 20
+        ):
+            prev_t = paragraphs[-1]["text"]
+            if prev_t.endswith("-") and not prev_t.endswith("--"):
+                paragraphs[-1]["text"] = prev_t[:-1] + text
+            else:
+                paragraphs[-1]["text"] = prev_t + " " + text
+            continue
+
         # 例如 B:p3:31 表示第二个输入文件、第 3 页、全文第 31 个保留段落。
         paragraphs.append(
             {
@@ -123,7 +741,8 @@ def read_paper(pdf, label):
             }
         )
 
-    return matching_key(title), paragraphs, references
+    geometric_refs = extract_reference_entries(pdf)
+    return matching_key(title), paragraphs, (geometric_refs or references)
 
 
 # 第五步：查论文 B 的参考文献，看看论文 A 是哪一条。反过来也适用。

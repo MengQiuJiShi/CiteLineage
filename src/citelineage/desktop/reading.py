@@ -1,13 +1,17 @@
-"""Native side-by-side paper reader. All paper content is rendered as plain text."""
+"""Native side-by-side paper reader. Render PDF pages and searchable text separately."""
 
+import re
 from pathlib import Path
 
+import pymupdf
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
+    QImage,
     QKeySequence,
+    QPixmap,
     QShortcut,
     QTextBlockFormat,
     QTextCharFormat,
@@ -22,8 +26,11 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -103,6 +110,61 @@ def _quotes(item, role):
     return refs
 
 
+class _PageView(QScrollArea):
+    """Rasterize only the current page and never hold a lock on the user's PDF."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self.page = 1
+        self.zoom = 1.0
+        self.image = QLabel()
+        self.setWidget(self.image)
+        self.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.setStyleSheet("QScrollArea {background: #edf1f2;}")
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.render)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.timer.start(90)
+
+    def change_page(self, page):
+        self.page = page
+        self.verticalScrollBar().setValue(0)
+        self.horizontalScrollBar().setValue(0)
+        self.render()
+
+    def magnify(self, factor):
+        self.zoom = min(3.0, max(1.0, self.zoom * factor))
+        self.render()
+
+    def render(self):
+        if not self.isVisible():
+            return
+        try:
+            with pymupdf.open(self.path) as doc:
+                page = doc[self.page - 1]
+                ratio = max(1.5, self.devicePixelRatioF())
+                scale = min(
+                    (self.viewport().width() - 2) * self.zoom * ratio / page.rect.width,
+                    4500 / max(page.rect.width, page.rect.height),
+                )
+                pix = page.get_pixmap(
+                    matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False
+                )
+                image = QImage(pix.samples_mv, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
+                bitmap = QPixmap.fromImage(image)
+                bitmap.setDevicePixelRatio(ratio)
+                self.image.setPixmap(bitmap)
+        except (OSError, RuntimeError, ValueError, IndexError, ZeroDivisionError):
+            self.image.setText("无法显示此页，请切换到提取文本。")
+        self.image.adjustSize()
+
+
 class _PaperPane(QWidget):
     def __init__(self, paper, role, item, parent=None):
         super().__init__(parent)
@@ -125,11 +187,23 @@ class _PaperPane(QWidget):
         layout.setSpacing(10)
         info = QHBoxLayout()
         info.setSpacing(12)
-        info.addWidget(_label({"A": "被引方", "B": "引用方", "": "论文原文"}[role], "role"))
+        role_text = {"A": "被引方 · ", "B": "引用方 · ", "": ""}[role]
+        info.addWidget(_label(role_text + paper.content_label, "role"))
         details = " · ".join(str(v) for v in (paper.author, paper.year) if v)
-        info.addWidget(_label(details, "meta"))
-        info.addStretch()
+        meta = _label(details, "meta")
+        meta.setToolTip(details)
+        meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        info.addWidget(meta, 1)
+        self.pages = None
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.body)
+        count = 0
         if paper.path and Path(paper.path).is_file():
+            try:
+                with pymupdf.open(paper.path) as doc:
+                    count = len(doc) if doc.is_pdf and not doc.needs_pass else 0
+            except (OSError, RuntimeError, ValueError):
+                pass
             info.addWidget(_button("打开 PDF  ↗", self.open_pdf, str(paper.path)))
         layout.addLayout(info)
         title = _label(paper.title, "title")
@@ -138,11 +212,31 @@ class _PaperPane(QWidget):
         title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(title)
 
+        if count:
+            self.pages = _PageView(paper.path)
+            self.stack.addWidget(self.pages)
+            controls = QHBoxLayout()
+            controls.setSpacing(4)
+            self.toggle = _button("提取文本", self.toggle_view)
+            controls.addWidget(self.toggle)
+            controls.addStretch()
+            self.number = QSpinBox()
+            self.number.setRange(1, count)
+            self.number.setSuffix(f" / {count}")
+            self.number.setKeyboardTracking(False)
+            self.number.valueChanged.connect(self.pages.change_page)
+            controls.addWidget(_button("‹", self.number.stepDown, "上一页"))
+            controls.addWidget(self.number)
+            controls.addWidget(_button("›", self.number.stepUp, "下一页"))
+            controls.addWidget(_button("−", lambda: self.pages.magnify(0.8), "缩小至适合宽度"))
+            controls.addWidget(_button("+", lambda: self.pages.magnify(1.25), "放大"))
+            layout.addLayout(controls)
+            self.stack.setCurrentWidget(self.pages)
         tools = QHBoxLayout()
         tools.setSpacing(6)
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
-        self.search.setPlaceholderText("查找原文")
+        self.search.setPlaceholderText("查找提取文本" if paper.has_fulltext else "查找摘要")
         self.search.setMinimumWidth(80)
         self.search.returnPressed.connect(self.search_next)
         self.search.textChanged.connect(self.clear_search)
@@ -156,12 +250,25 @@ class _PaperPane(QWidget):
         tools.addWidget(self.jump)
         layout.addLayout(tools)
         layout.addWidget(_rule())
-        layout.addWidget(self.body, 1)
+        layout.addWidget(self.stack, 1)
         self.status = _label("", "meta")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.clear_search()
         self.populate(_quotes(item, role))
+
+    def text_view(self):
+        self.stack.setCurrentWidget(self.body)
+        if self.pages:
+            self.toggle.setText("PDF 原页")
+
+    def toggle_view(self):
+        if self.stack.currentWidget() is self.pages:
+            self.text_view()
+        else:
+            self.toggle.setText("提取文本")
+            self.stack.setCurrentWidget(self.pages)
+            self.pages.render()
 
     def open_pdf(self):
         url = QUrl.fromLocalFile(str(Path(self.paper.path).resolve()))
@@ -192,11 +299,15 @@ class _PaperPane(QWidget):
             cursor.insertText(text, style)
             return start, cursor.position()
 
+        preview = not self.paper.has_fulltext
         for paragraph in self.paper.paragraphs:
             text = paragraph.get("text", "")
             if not text:
                 continue
             section = paragraph.get("section")
+            if preview:
+                section = "摘要 · 未获取正文"
+                text = text.removeprefix(self.paper.title + ". ")
             if section and section != "Unknown" and section != last_section:
                 append(section, heading)
                 last_section = section
@@ -267,7 +378,11 @@ class _PaperPane(QWidget):
             self.show_evidence()
 
     def show_evidence(self):
+        self.text_view()
         cursor, ref, exact = self.hits[self.active]
+        page = re.search(r":p(\d+):", ref.get("id", ""))
+        if self.pages and page and exact:
+            self.number.setValue(int(page[1]))
         self.search_hit = None
         self.jump.setText(f"证据  {self.active + 1} / {len(self.hits)}")
         location = ref.get("section") or ref.get("id", "")
@@ -286,6 +401,7 @@ class _PaperPane(QWidget):
         query = self.search.text().strip()
         if not query:
             return
+        self.text_view()
         doc = self.body.document()
         edge = doc.characterCount() - 1 if backward else 0
         start = edge
@@ -312,7 +428,15 @@ class ReadingDialog(QDialog):
         self.setObjectName("paperReader")
         self.setStyleSheet(STYLE)
         context_only = target is not None and not source.paragraphs
-        title = "查看引用上下文" if context_only else ("并排查看原文" if target else "阅读原文")
+        title = (
+            "查看引用上下文"
+            if context_only
+            else (
+                ("并排查看原文" if source.has_fulltext and target.has_fulltext else "摘要与引用上下文")
+                if target
+                else source.read_label
+            )
+        )
         self.setWindowTitle(f"{title} · CiteLineage")
         area = self.screen().availableGeometry()
         self.resize(

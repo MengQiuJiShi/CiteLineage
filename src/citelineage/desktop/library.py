@@ -24,6 +24,31 @@ class Paper:
     references: list[str] = field(default_factory=list)
     digest: str = ""
     external_id: str = ""
+    reference_pool: list[dict] = field(default_factory=list)
+
+    @property
+    def has_fulltext(self) -> bool:
+        # Older libraries store previews in paragraphs, sometimes even alongside a PDF path.
+        for row in self.paragraphs:
+            section = str(row.get("section", "")).strip().casefold()
+            if (
+                section not in {"online abstract & overview", "abstract", "summary", "摘要", "概要"}
+                and row.get("text", "").strip()
+            ):
+                return True
+        return False
+
+    @property
+    def content_label(self) -> str:
+        if not self.has_fulltext:
+            return "仅摘要" if self.paragraphs else "题录"
+        if self.paragraphs[0].get("id", "").startswith(("A:html:", "B:html:")):
+            return "HTML 正文"
+        return "PDF 正文" if self.path else "在线正文"
+
+    @property
+    def read_label(self) -> str:
+        return "阅读原文" if self.has_fulltext else ("阅读摘要" if self.paragraphs else "暂无正文")
 
     def record(self) -> Record:
         # 仅传题录。不得将本地文件路径、全文或模型笔记交给检索提供方。
@@ -216,7 +241,7 @@ class Library:
                 raise ValueError("请选择本地 PDF 文件。")
             digest = _digest(path)
             existing = next((p for p in papers.values() if p.digest == digest), None)
-            if existing:
+            if existing and existing.has_fulltext:
                 paper = replace(existing, path=str(path))
             else:
                 paper = _paper_from_pdf(path, digest)
@@ -226,17 +251,190 @@ class Library:
                     for p in papers.values()
                     if not p.digest and title_key and matching_key(p.title) == title_key
                 ]
-                existing = matches[0] if len(matches) == 1 else None
+                existing = existing or (matches[0] if len(matches) == 1 else None)
                 if existing:
                     paper.id = existing.id
                     paper.external_id = existing.external_id
                     paper.author = existing.author or paper.author
                     paper.year = existing.year or paper.year
-                    paper.paragraphs = existing.paragraphs or paper.paragraphs
+                    paper.reference_pool = existing.reference_pool or paper.reference_pool
             papers[paper.id] = paper
             if paper.id not in imported:
                 imported.append(paper.id)
         return self._commit(papers, self.edges.copy(), imported)
+
+    def attach_pdf(self, paper_id: str, path: Path) -> str:
+        """将下载的全文 PDF 直接绑定到指定题录节点，自动补齐正文并升级待核对的虚线引用。"""
+        if paper_id not in self.papers:
+            raise ValueError("未找到待关联的论文题录。")
+        resolved = Path(path).resolve(strict=True)
+        if resolved.suffix.lower() != ".pdf" or not resolved.is_file():
+            raise ValueError("下载的文件不是有效的本地 PDF。")
+        digest = _digest(resolved)
+        papers = self.papers.copy()
+        edges = self.edges.copy()
+        target = papers[paper_id]
+        existing = next((p for p in papers.values() if p.digest == digest), None)
+
+        if existing and existing.id != paper_id:
+            papers[existing.id] = replace(
+                existing,
+                path=str(resolved),
+                external_id=existing.external_id or target.external_id,
+                author=existing.author or target.author,
+                year=existing.year or target.year,
+            )
+            del papers[paper_id]
+            merged_edges: dict[tuple[str, str], Edge] = {}
+            for edge in edges:
+                src = existing.id if edge.source == paper_id else edge.source
+                dst = existing.id if edge.target == paper_id else edge.target
+                if src == dst:
+                    continue
+                pair = (src, dst)
+                prev = merged_edges.get(pair)
+                if prev is None or (not prev.items and edge.items):
+                    merged_edges[pair] = Edge(src, dst, edge.items)
+            self._commit(papers, list(merged_edges.values()), [existing.id])
+            return existing.id
+
+        parsed = _paper_from_pdf(resolved, digest)
+        papers[paper_id] = replace(
+            target,
+            title=target.title or parsed.title,
+            author=target.author or parsed.author,
+            year=target.year or parsed.year,
+            paragraphs=parsed.paragraphs,
+            path=str(resolved),
+            references=parsed.references,
+            digest=digest,
+        )
+        self._commit(papers, edges, [paper_id])
+        return paper_id
+
+    def refresh_pdf_content(self, paper_id: str) -> None:
+        """当本地原 PDF 仍存在时，按最新版面去噪规则重新提取正文与末尾 References。"""
+        if paper_id not in self.papers:
+            return
+        paper = self.papers[paper_id]
+        if not paper.path:
+            return
+        pdf_path = Path(paper.path)
+        if not pdf_path.is_file():
+            return
+        _, paragraphs, references = read_paper(pdf_path, "B")
+        self.papers[paper_id] = replace(paper, paragraphs=paragraphs, references=references)
+
+    def apply_extracted_references(
+        self,
+        seed_id: str,
+        selected: list[tuple[Record, list[dict]]],
+        cached_pool: list[dict],
+        *,
+        replace_previous: bool = False,
+    ) -> list[str]:
+        """将精选的 Top-K 参考文献（连同原文已定位的引用段落）直接入库上图，其余条目写入该论文的缓存引用库。"""
+        if seed_id not in self.papers:
+            raise ValueError("未找到种子论文。")
+        papers = self.papers.copy()
+        edges = self.edges.copy()
+
+        if replace_previous:
+            keep_ext = {rec.external_id for rec, _ in selected if rec.external_id}
+            removed_sources: set[str] = set()
+            kept_edges: list[Edge] = []
+            for edge in edges:
+                if edge.target != seed_id:
+                    kept_edges.append(edge)
+                    continue
+                src_paper = papers.get(edge.source)
+                has_claims = any(row.get("claims") for row in edge.items)
+                if (
+                    src_paper is not None
+                    and not src_paper.digest
+                    and not has_claims
+                    and src_paper.external_id not in keep_ext
+                ):
+                    removed_sources.add(edge.source)
+                else:
+                    kept_edges.append(edge)
+            edges = kept_edges
+            still_used = {k for e in edges for k in (e.source, e.target)}
+            for orphan in removed_sources - still_used:
+                papers.pop(orphan, None)
+
+        edge_index = {(e.source, e.target): idx for idx, e in enumerate(edges)}
+        by_id = {p.external_id: p.id for p in papers.values() if p.external_id}
+        imported: list[str] = []
+
+        for record, items in selected:
+            if not record.external_id:
+                raise ValueError("参考文献记录缺少外部 ID。")
+            key = by_id.get(record.external_id)
+            if key is None:
+                title = matching_key(record.title)
+                matches = [
+                    p
+                    for p in papers.values()
+                    if not p.external_id
+                    and title
+                    and matching_key(p.title) == title
+                    and not (record.year and p.year and record.year != p.year)
+                ]
+                if len(matches) == 1:
+                    old = matches[0]
+                    key = old.id
+                    papers[key] = replace(
+                        old,
+                        external_id=record.external_id,
+                        author=old.author or record.author,
+                        year=old.year or record.year,
+                    )
+                else:
+                    key = "ref-" + sha256(record.external_id.encode()).hexdigest()[:24]
+                    papers[key] = Paper(
+                        key, record.title, record.author, record.year, [], external_id=record.external_id
+                    )
+                by_id[record.external_id] = key
+
+            if key == seed_id:
+                continue
+            if key not in imported:
+                imported.append(key)
+            pair = (key, seed_id)
+            if pair in edge_index:
+                prev = edges[edge_index[pair]]
+                has_claims = any(row.get("claims") for row in prev.items)
+                if not has_claims and items and not prev.items:
+                    edges[edge_index[pair]] = Edge(key, seed_id, items)
+            else:
+                edge_index[pair] = len(edges)
+                edges.append(Edge(key, seed_id, items))
+
+        linked_ids = {e.source for e in edges if e.target == seed_id}
+        linked_ext = {papers[k].external_id for k in linked_ids if k in papers and papers[k].external_id}
+        linked_titles = {matching_key(papers[k].title) for k in linked_ids if k in papers and papers[k].title}
+        clean_pool = [
+            row
+            for row in cached_pool
+            if isinstance(row, dict)
+            and not (row.get("external_id") and row["external_id"] in linked_ext)
+            and not (row.get("title") and matching_key(str(row["title"])) in linked_titles)
+        ]
+        papers[seed_id] = replace(papers[seed_id], reference_pool=clean_pool)
+        self._commit(papers, edges, [seed_id, *imported])
+        return imported
+
+    def attach_online_paragraphs(self, paper_id: str, paragraphs: list[dict]) -> None:
+        """为可在线阅读但暂未落地本地 PDF 的文献写入在线全文或通览段落，摘要仅供预览。"""
+        if paper_id not in self.papers or not paragraphs:
+            return
+        cur = self.papers[paper_id]
+        if cur.has_fulltext:
+            return
+        papers = self.papers.copy()
+        papers[paper_id] = replace(cur, paragraphs=paragraphs)
+        self._commit(papers, self.edges.copy(), [paper_id])
 
     def _commit(self, papers, edges, imported):
         """匹配与落盘必须同时成功。失败时恢复内存快照，下一次导入仍然可用。"""

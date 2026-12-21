@@ -39,6 +39,7 @@ QLineEdit:focus, QComboBox:focus { border:1px solid #007969; }
 #searchbox { border:1px solid #dce2df; border-radius:7px; background:#fafbf9; }
 #searchbox QLineEdit { border:none; padding:0; background:transparent; }
 #zoom { background:white; border:1px solid #d9dfdc; border-radius:7px; }
+#poolcard { background:#f7faf9; border:1px solid #e2eae8; border-radius:7px; }
 QScrollArea, QListWidget { background:white; border:0; outline:0; }
 QListWidget::item { border-bottom:1px solid #eef0ef; padding:12px; }
 QListWidget::item:selected { background:#e8f6f1; color:#006252; }
@@ -102,7 +103,20 @@ STROKES = {
     "down": [[(6, 9), (12, 15), (18, 9)]],
     "arrow": [[(3, 12), (21, 12)], [(15, 6), (21, 12), (15, 18)]],
     "flow": [[(12, 3), (12, 21)], [(6, 15), (12, 21), (18, 15)]],
+    "download": [
+        [(12, 3), (12, 15)],
+        [(7, 10), (12, 15), (17, 10)],
+        [(4, 17), (4, 20), (20, 20), (20, 17)],
+    ],
     "plus": [[(4, 12), (20, 12)], [(12, 4), (12, 20)]],
+    "new_map": [
+        [(3, 6), (9, 4), (15, 6), (21, 4), (21, 14)],
+        [(15, 19), (9, 17), (3, 19), (3, 6)],
+        [(9, 4), (9, 17)],
+        [(15, 6), (15, 13)],
+        [(16, 18), (22, 18)],
+        [(19, 15), (19, 21)],
+    ],
     "minus": [[(4, 12), (20, 12)]],
     "close": [[(5, 5), (19, 19)], [(19, 5), (5, 19)]],
     "external": [

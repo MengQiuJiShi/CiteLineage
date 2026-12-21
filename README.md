@@ -14,7 +14,7 @@ CiteLineage 是一个 Python 桌面工具，用来回答“这篇论文具体借
 | --- | --- |
 | 导入本地 PDF、库内搜索、文献地图、收藏、并排阅读 | 可用，使用原生 PySide6 界面 |
 | 从 B 定位引用、通读 A、逐处比较、核对引文、证据不足时补查 | 已接入。提取原文可离线运行，生成分析需要 DeepSeek API Key |
-| 按关键词找论文、查当前论文的参考文献 | 已完成接口、结果选择和地图接入。真实检索服务待实现 |
+| 按关键词找论文、查当前论文的参考文献、在线下载全文 | 已接入 OpenAlex、Semantic Scholar、arXiv 与开放获取/订阅 PDF 下载，支持桌面端配置本地 `.env` |
 
 当前仅向参考文献方向扩展。已入库论文之间的引用关系仍可浏览。开题材料记录最初的设计，当前版本的范围以本页为准。
 
@@ -49,7 +49,20 @@ python -m venv .venv
 
 在右侧“参考文献”旁点“在线查找”，勾选返回的论文并加入地图。应看到一条指向初始论文的虚线。也可在顶部点“在线检索”并输入 `Example`。两个入口在示例中均不访问网络。
 
-**负责检索的同学请先读 [接入说明](docs/search.md)**，重点是 [接口定义](src/citelineage/search.py)、[注册入口](src/citelineage/provider.py) 和 [离线示例](examples/search_demo.py)。主程序默认关闭在线入口，配置检索实现后自动启用。
+**负责检索的同学请先读 [接入说明](docs/search.md)**，重点是 [接口定义](src/citelineage/search.py)、[多源实现](src/citelineage/academic.py)、[全文下载](src/citelineage/downloader.py)、[注册入口](src/citelineage/provider.py) 和 [离线示例](examples/search_demo.py)。
+
+### 在线检索、全文下载与 `.env` 账户配置
+
+主程序默认启用多源题录检索与全文下载：
+
+- **题录与参考文献数据源**：优先查询 OpenAlex（覆盖主流期刊与会议），自动回退至 Semantic Scholar 与 arXiv Atom 接口；支持按关键词、论文标题、DOI、`arXiv:...`、`PMID` 检索，并查询种子论文直接引用的上游参考文献。
+- **全文 PDF 下载优先级**：在论文详情或待核对连线面板点击“在线下载全文”时，按 **arXiv PDF → Europe PMC → OpenAlex / Semantic Scholar / Unpaywall 开放获取直链 → 已配置的出版商全文 API（Elsevier ScienceDirect、Wiley TDM 等）/ 校园网 DOI 直链** 顺序尝试，校验真实 PDF 后自动写入本地 `Downloads/` 并绑定节点、升级实线。
+- **本地 `.env` 凭证配置**：点击桌面端左下角齿轮图标 → **“检索与账户设置 (.env)…”**（或复制 [.env.example](.env.example) 为 `.env`），可按需填写：
+  - `CITELINEAGE_EMAIL`：联系邮箱，用于进入 OpenAlex Polite Pool 高速池并启用 Unpaywall 开放全文查询；
+  - `S2_API_KEY`、`OPENALEX_API_KEY`、`NCBI_API_KEY`：可选，提升对应学术检索接口限额；
+  - `ELSEVIER_API_KEY`、`ELSEVIER_INSTTOKEN`、`SPRINGER_API_KEY`、`WILEY_TDM_TOKEN`：可选，用于机构订阅数据库的全文 API 下载；
+  - `CITELINEAGE_HTTP_PROXY`：可选，访问 arXiv 或国际接口受限时配置本地 HTTP/HTTPS 代理。
+- **已知限制**：既无 arXiv 预印本、又未开放获取且无可用出版商 API 权限的闭源论文无法自动下载，请通过校园网浏览器下载 PDF 后按 `Ctrl+O` 导入；上游数据库未收录参考文献列表的论文可能返回空结果。
 
 ## Python 调用
 
@@ -73,6 +86,8 @@ print(result["status"])
 ## 数据与密钥
 
 - 导入、查看已有结论与库内搜索均可离线完成。桌面端密钥按次输入，不写入文献库。不要把密钥写入代码或提交到 Git。
-- 启动模型分析会将 A 全文、B 的引用上下文提交给 DeepSeek。补查时可能发送 B 全文。请确认有权限提交两篇论文，并留意 API 用量。
+- 筛选参考文献时可以使用在线摘要和引用语境。配置 DeepSeek 后，筛选也可能调用模型。仅摘要的论文可上图和阅读，但单条和批量关系分析均要求两侧有正文，并在 B 中定位引文。
+- 阅读本地 PDF 时默认显示原页，可翻页、缩放。搜索和证据定位会切到提取文本，点击「PDF 原页」可返回。在线正文按章节显示。
+- 关系分析向 DeepSeek 提交 A 的全部已提取段落和 B 的引文及前后各一段，证据不足时补查 B 的全部已提取段落。模型读取文本，PDF 中的图片、公式、表格及扫描页可能未完整提取。请确认有权限提交两篇论文，并留意 API 用量。
 - Windows 桌面数据默认保存在 `%LOCALAPPDATA%\CiteLineage`。其中含原文、文件路径、阅读笔记与关联记录。原 PDF 仍在导入时的位置。仓库不包含个人文献库。
 - 自动匹配和模型复核均可能出错。用于科研写作前，请按引文位置回到原文确认。

@@ -51,6 +51,74 @@ class DesktopReaderTests(unittest.TestCase):
 
         cls.app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
 
+    def test_preview_blocks_both_actions_and_upgrades_on_import(self):
+        from unittest.mock import patch
+
+        from citelineage.desktop.app import Window
+        from citelineage.desktop.library import Edge
+        from citelineage.desktop.reading import ReadingDialog
+
+        with tempfile.TemporaryDirectory() as storage:
+            lib = Library(Path(storage))
+            a = paper("a", "Earlier paper", "Earlier paper. Preview")
+            a.paragraphs[0]["section"] = "Online Abstract & Overview"
+            b = paper("b", "Later", "As in [1].")
+            lib.papers = {"a": a, "b": b}
+            edge = Edge("a", "b", [{"paragraph": b.paragraphs[0], "claims": [], "reason": ""}])
+            lib.edges = [edge]
+            win = Window(lib, env_path=Path(storage) / ".env")
+            win.select(("a", "b"))
+            self.assertTrue(win.panel.run_btn.isHidden())
+            with (
+                patch.object(win, "start_task") as task,
+                patch("citelineage.desktop.app.QInputDialog.getText") as prompt,
+            ):
+                win.start_analysis(edge)
+                win.start_batch_analysis("b", api_key="test")
+                task.assert_not_called()
+                prompt.assert_not_called()
+            win.close()
+            dialog = ReadingDialog(None, a)
+            self.assertIn("阅读摘要", dialog.windowTitle())
+            self.assertNotIn("Earlier paper.", dialog.left.body.toPlainText())
+            dialog.close()
+            path = Path(storage) / "test.pdf"
+            path.touch()
+            parsed = paper("new", "Earlier paper", "Full methods")
+            with patch("citelineage.desktop.library._paper_from_pdf", return_value=parsed):
+                self.assertEqual(lib.import_pdfs([path]), ["a"])
+            self.assertTrue(lib.papers["a"].has_fulltext)
+            lib.attach_online_paragraphs("a", a.paragraphs)
+            self.assertEqual(lib.papers["a"].paragraphs[0]["text"], "Full methods")
+
+    def test_pdf_page_render_and_search(self):
+        import pymupdf
+
+        from citelineage.desktop.reading import ReadingDialog
+
+        with tempfile.TemporaryDirectory() as storage:
+            path = Path(storage) / "test.pdf"
+            with pymupdf.open() as doc:
+                for text in ["Title", "Methods"]:
+                    doc.new_page().insert_text((72, 72), text)
+                doc.save(path)
+            a = paper("a", "Example", "Methods")
+            a.path = str(path)
+            dialog = ReadingDialog(None, a)
+            dialog.show()
+            self.app.processEvents()
+            pane = dialog.left
+            self.assertIs(pane.stack.currentWidget(), pane.pages)
+            pane.number.setValue(2)
+            self.assertEqual(pane.pages.page, 2)
+            self.assertFalse(pane.pages.image.pixmap().isNull())
+            pane.search.setText("Methods")
+            pane.search_next()
+            self.assertIs(pane.stack.currentWidget(), pane.body)
+            pane.toggle.click()
+            self.assertIs(pane.stack.currentWidget(), pane.pages)
+            dialog.close()
+
     def test_table_across_lines_opens_in_original_text(self):
         from citelineage.desktop.reading import ReadingDialog
 

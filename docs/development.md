@@ -6,7 +6,8 @@
 
 | 入口 | 维护的内容 |
 | --- | --- |
-| [search.py](../src/citelineage/search.py)、[provider.py](../src/citelineage/provider.py) | 关键词与参考文献检索接口、结果校验及服务注册。见 [交接说明](search.md) |
+| [search.py](../src/citelineage/search.py)、[provider.py](../src/citelineage/provider.py)、[academic.py](../src/citelineage/academic.py) | 关键词与参考文献检索接口、多源检索实现及服务注册。见 [交接说明](search.md) |
+| [config.py](../src/citelineage/config.py)、[downloader.py](../src/citelineage/downloader.py)、[desktop/settings.py](../src/citelineage/desktop/settings.py) | 本地 `.env` 凭证读写、arXiv 优先的全文 PDF 下载及桌面端账户配置弹窗 |
 | [desktop/app.py](../src/citelineage/desktop/app.py)、[desktop/discovery.py](../src/citelineage/desktop/discovery.py) | 主窗口、工作线程、结果勾选与入库 |
 | [desktop/library.py](../src/citelineage/desktop/library.py) | PDF 去重、题录合并、引用方向、原文匹配、本地持久化 |
 | [desktop/graph.py](../src/citelineage/desktop/graph.py)、[desktop/inspector.py](../src/citelineage/desktop/inspector.py)、[desktop/reading.py](../src/citelineage/desktop/reading.py) | 绘制地图、显示逐处证据、在双方原文定位 |
