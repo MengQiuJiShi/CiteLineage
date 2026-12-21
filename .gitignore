@@ -234,3 +234,4 @@ library.json
 desktop.json
 workspace.lock
 *.log
+setup.bat
