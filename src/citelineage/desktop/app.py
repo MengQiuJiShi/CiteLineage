@@ -36,11 +36,12 @@ from ..ref_extractor import (
 from ..reference_pipeline import Options, run_references
 from ..search import Mode, SearchProvider, lookup
 from ..tasks import Cancelled, Journal, check_stop
-from .analysis import analyze
+from .analysis import analyze, summarize
 from .discovery import choose_records
 from .graph import CitationMap, MapPreset, authors
 from .inspector import Inspector
 from .library import Library
+from .lineage_view import LineageDialog
 from .new_map import NewMapChoice, choose_new_map
 from .reading import ReadingDialog
 from .reference_picker import ReferencePicker, configure, edit_record
@@ -175,6 +176,7 @@ class Window(QMainWindow):
         self.panel.select.connect(self.select)
         self.panel.openReading.connect(self.open_reading)
         self.panel.bookmark.connect(self.bookmark)
+        self.panel.lineage.connect(self.open_lineage)
         self.panel.runAnalysis.connect(self.start_analysis)
         self.panel.focusPaper.connect(self.focus_paper)
         self.panel.importFile.connect(self.choose_pdfs)
@@ -926,6 +928,12 @@ class Window(QMainWindow):
         else:
             self.reset_view()
 
+    def open_lineage(self, target, source):
+        dialog = LineageDialog(self, self.graph.papers, self.graph.edges, target, source)
+        if dialog.exec() and dialog.selected:
+            self.select(dialog.selected)
+        dialog.deleteLater()
+
     def open_reading(self, source, target, item):
         dialog = ReadingDialog(self, source, target, item)
         dialog.exec()
@@ -1500,7 +1508,7 @@ class Window(QMainWindow):
         key, ok = QInputDialog.getText(
             self,
             "分析引用关系",
-            f"A · {source.content_label}（{len(source.paragraphs)} 段）　B · {target.content_label}（{len(target.paragraphs)} 段）\n向 DeepSeek 发送 A 的全部已提取正文和 B 的引文及前后各一段，必要时补查 B 的全部已提取正文。\n输入本次使用的 API Key",
+            f"A · {source.content_label}（{len(source.paragraphs)} 段）　B · {target.content_label}（{len(target.paragraphs)} 段）\n向 DeepSeek 发送 A 的全部已提取正文和 B 的引文、前后各一段及每批最多 5 段相关正文，必要时补查 B 的全部已提取正文。有核验结果时另发最多两次综合与复核请求，按用量计费。\n输入本次使用的 API Key",
             QLineEdit.EchoMode.Password,
             text=saved_key,
         )
@@ -1508,20 +1516,21 @@ class Window(QMainWindow):
             return
 
         def compute(progress):
-            return analyze(source, target, edge.items, key, self.library.storage / "Memory", progress)
+            items = analyze(source, target, edge.items, key, self.library.storage / "Memory", progress)
+            return items, *summarize(items, key, progress)
 
-        def complete(items):
-            old = edge.items
-            edge.items = items
+        def complete(result):
+            old = edge.items, edge.synthesis, edge.synthesis_note
+            edge.items, edge.synthesis, edge.synthesis_note = result
             try:
                 self.library.save()
             except Exception:
-                edge.items = old
+                edge.items, edge.synthesis, edge.synthesis_note = old
                 raise
             if self.selection == (edge.source, edge.target):
                 self.select(self.selection, remember=False)
             self.rebuild()
-            self.notify("分析已保存，可在引用分析栏查看各处证据。")
+            self.notify(edge.synthesis_note or "分析已保存，可在技术脉络中查看结论和原文。")
 
         self.start_task("正在准备引用分析…", compute, complete, discard_on_cancel=True)
 
@@ -1569,7 +1578,7 @@ class Window(QMainWindow):
             typed, ok = QInputDialog.getText(
                 self,
                 "批量通读与引用关系深度分析 (Part 2)",
-                f"将向 DeepSeek 发送 {len(edges_to_run)} 篇被引论文的已提取正文、主论文引文上下文，必要时补查主论文正文。已跳过仅摘要和题录。\n"
+                f"将向 DeepSeek 发送 {len(edges_to_run)} 篇被引论文的已提取正文、主论文引文上下文及每批最多 5 段相关正文，必要时补查主论文正文。已跳过仅摘要和题录。每对另发最多两次综合与复核请求，按用量计费。\n"
                 "确认或输入 DeepSeek API Key：",
                 QLineEdit.EchoMode.Password,
                 text=key,
@@ -1599,6 +1608,8 @@ class Window(QMainWindow):
 
                 try:
                     items = analyze(source, target, edge.items, key, memory_dir, report)
+                    rows, note = summarize(items, key, report)
+                    check_stop()
                 except Cancelled:
                     raise
                 except Exception as exc:
@@ -1607,7 +1618,7 @@ class Window(QMainWindow):
                     progress(f"{source.title[:44]} · {error}")
                     continue
                 idx = incoming.edges.index(edge)
-                incoming.edges[idx] = replace(edge, items=items)
+                incoming.edges[idx] = replace(edge, items=items, synthesis=rows, synthesis_note=note)
                 try:
                     incoming.save()
                 except Exception:

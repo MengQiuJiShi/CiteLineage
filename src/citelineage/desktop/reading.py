@@ -4,13 +4,14 @@ import re
 from pathlib import Path
 
 import pymupdf
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
     QImage,
     QKeySequence,
+    QPainter,
     QPixmap,
     QShortcut,
     QTextBlockFormat,
@@ -110,13 +111,31 @@ def _quotes(item, role):
     return refs
 
 
+def pdf_highlights(page, quote):
+    """Only highlight a unique match. A single quote may span several lines."""
+    needle = " ".join(quote.split())
+    if not needle:
+        return []
+    matches = page.search_for(needle)
+
+    def normalize(text):
+        return "".join(text.split()).casefold()
+
+    if not matches or normalize("".join(page.get_textbox(rect) for rect in matches)) != normalize(needle):
+        return []
+    return matches
+
+
 class _PageView(QScrollArea):
     """Rasterize only the current page and never hold a lock on the user's PDF."""
+
+    mark_status = Signal(str)
 
     def __init__(self, path):
         super().__init__()
         self.path = path
         self.page = 1
+        self.mark = None
         self.zoom = 1.0
         self.image = QLabel()
         self.setWidget(self.image)
@@ -158,8 +177,33 @@ class _PageView(QScrollArea):
                 )
                 image = QImage(pix.samples_mv, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
                 bitmap = QPixmap.fromImage(image)
+                focus = None
+                status = ""
+                if self.mark and self.mark[0] == self.page:
+                    rects = pdf_highlights(page, self.mark[1])
+                    status = "原页已高亮" if rects else "原页无法唯一定位，请查看提取文本"
+                    if rects:
+                        painter = QPainter(bitmap)
+                        try:
+                            for rect in rects:
+                                area = rect * page.rotation_matrix * pymupdf.Matrix(scale, scale)
+                                painter.fillRect(
+                                    int(area.x0),
+                                    int(area.y0),
+                                    int(area.width),
+                                    int(area.height),
+                                    QColor(255, 192, 25, 100),
+                                )
+                                if focus is None:
+                                    focus = (int(area.x0 / ratio), int(area.y0 / ratio))
+                        finally:
+                            painter.end()
                 bitmap.setDevicePixelRatio(ratio)
+                self.mark_status.emit(status)
                 self.image.setPixmap(bitmap)
+                self.image.adjustSize()
+                if focus:
+                    self.ensureVisible(*focus, 35, 85)
         except (OSError, RuntimeError, ValueError, IndexError, ZeroDivisionError):
             self.image.setText("无法显示此页，请切换到提取文本。")
         self.image.adjustSize()
@@ -170,6 +214,7 @@ class _PaperPane(QWidget):
         super().__init__(parent)
         self.setObjectName("paperPane")
         self.setMinimumWidth(350)
+        self.candidate = role == "A" and item.get("candidate")
         self.paper = paper
         self.hits = []
         self.active = 0
@@ -252,15 +297,22 @@ class _PaperPane(QWidget):
         layout.addWidget(_rule())
         layout.addWidget(self.stack, 1)
         self.status = _label("", "meta")
+        self.location = ""
+        if self.pages:
+            self.pages.mark_status.connect(self.pdf_status)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.clear_search()
         self.populate(_quotes(item, role))
 
+    def pdf_status(self, status):
+        self.status.setText("  ·  ".join(filter(None, [self.location, status])) if status else "")
+
     def text_view(self):
         self.stack.setCurrentWidget(self.body)
         if self.pages:
             self.toggle.setText("PDF 原页")
+            self.status.setText(self.location)
 
     def toggle_view(self):
         if self.stack.currentWidget() is self.pages:
@@ -378,15 +430,26 @@ class _PaperPane(QWidget):
             self.show_evidence()
 
     def show_evidence(self):
-        self.text_view()
+        pdf_mode = self.pages and self.stack.currentWidget() is self.pages and self.jump.text()
+        if not pdf_mode:
+            self.text_view()
         cursor, ref, exact = self.hits[self.active]
         page = re.search(r":p(\d+):", ref.get("id", ""))
-        if self.pages and page and exact:
-            self.number.setValue(int(page[1]))
+        if self.pages:
+            self.pages.mark = None
+            if page and exact:
+                self.pages.mark = (int(page[1]), ref["quote"])
+                self.number.setValue(int(page[1]))
+
         self.search_hit = None
         self.jump.setText(f"证据  {self.active + 1} / {len(self.hits)}")
         location = ref.get("section") or ref.get("id", "")
-        self.status.setText(location if exact else f"仅有摘录，未定位到全文  ·  {location}")
+        if self.candidate:
+            location = "用词匹配候选，待核实  ·  " + location
+        self.location = location if exact else f"仅有摘录，未定位到全文  ·  {location}"
+        self.status.setText(self.location)
+        if pdf_mode:
+            self.pages.render()
         self.highlight()
         self.reveal(cursor)
 

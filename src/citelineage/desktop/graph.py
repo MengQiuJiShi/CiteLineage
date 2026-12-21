@@ -19,6 +19,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QToolTip, QWidget
 
+from ..lineage import headline
 from .style import GRAY, GREEN, INK, MINT, PAPER, font
 
 
@@ -605,6 +606,9 @@ class CitationMap(QWidget):
                 if edge:
                     verb = "被" if edge.items else "待核对 · 可能被"
                     tip = f"{self.papers[target[0]].title}\n{verb} {self.papers[target[1]].title} 引用"
+                    if all(self.papers[k].has_fulltext for k in target) and (row := headline(edge)):
+                        status = "（推断）" if row["inferred"] else ""
+                        tip += f"\n{row['kind']}{status} · {row['text'][:120]}"
             self.setToolTip(tip)
             self.update()
 

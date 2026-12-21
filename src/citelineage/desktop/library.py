@@ -62,6 +62,13 @@ class Edge:
     source: str
     target: str
     items: list[dict]
+    synthesis: list[dict] = field(default_factory=list)
+    synthesis_note: str = ""
+
+
+def _evidence_key(edge):
+    payload = json.dumps([edge.source, edge.target, edge.items], ensure_ascii=False, sort_keys=True)
+    return sha256(payload.encode()).hexdigest()
 
 
 def _new_id(papers, base):
@@ -140,6 +147,13 @@ class Library:
             data = json.loads(self.file.read_text(encoding="utf-8-sig"))
             self.papers = {record["id"]: Paper(**record) for record in data["papers"]}
             self.edges = [Edge(**record) for record in data["edges"]]
+            summaries = data.get("syntheses", {})
+            if summaries:
+                for edge in self.edges:
+                    if edge.items:
+                        summary = summaries.get(_evidence_key(edge), {})
+                        edge.synthesis = summary.get("rows", [])
+                        edge.synthesis_note = summary.get("note", "")
             if len(self.papers) != len(data["papers"]) or any(
                 e.source not in self.papers or e.target not in self.papers or e.source == e.target
                 for e in self.edges
@@ -158,7 +172,13 @@ class Library:
             self.file,
             {
                 "papers": [asdict(paper) for paper in self.papers.values()],
-                "edges": [asdict(edge) for edge in self.edges],
+                # Keep the original edge schema readable by the previous desktop version.
+                "edges": [dict(source=e.source, target=e.target, items=e.items) for e in self.edges],
+                "syntheses": {
+                    _evidence_key(e): dict(rows=e.synthesis, note=e.synthesis_note)
+                    for e in self.edges
+                    if e.synthesis or e.synthesis_note
+                },
             },
         )
 
@@ -324,7 +344,7 @@ class Library:
                 pair = (src, dst)
                 prev = merged_edges.get(pair)
                 if prev is None or (not prev.items and edge.items):
-                    merged_edges[pair] = Edge(src, dst, edge.items)
+                    merged_edges[pair] = replace(edge, source=src, target=dst)
             self._commit(papers, list(merged_edges.values()), [existing.id])
             return existing.id
 
