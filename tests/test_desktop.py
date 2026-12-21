@@ -22,11 +22,11 @@ class DesktopLibraryTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as folder:
             for first, second in [(a, b), (b, a)]:
-                library = Library(Path(folder))
+                library = Library(Path(folder) / first.id)
                 library.papers = {first.id: first, second.id: second}
                 library._connect({second.id})
                 library.save()
-                loaded = Library(Path(folder))
+                loaded = Library(Path(folder) / first.id)
                 loaded.load()
                 self.assertEqual([(e.source, e.target) for e in loaded.edges], [("a", "b")])
                 row = loaded.edges[0].items[0]["paragraph"]
@@ -50,6 +50,21 @@ class DesktopReaderTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
 
         cls.app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+
+    def test_summary_counts_verified_works_and_completed_negative_results(self):
+        from citelineage.desktop.inspector import summarize_edges
+        from citelineage.desktop.library import Edge
+
+        edge = Edge("a", "b", [{"claims": [{"relation": "沿用"}]}, {"claims": [{"relation": "沿用"}]}])
+        empty = Edge("c", "b", [{"claims": [], "reason": "不足"}])
+        flagged = Edge("d", "b", edge.items)
+        flagged.review_reason = "待核对"
+        self.assertTrue(empty.analyzed)
+        self.assertFalse(flagged.analyzed)
+        summary = summarize_edges([edge, empty, flagged])
+        self.assertIn("1/3", summary)
+        self.assertIn("沿用 1", summary)
+        self.assertIn("定位 3 处", summary)
 
     def test_preview_blocks_both_actions_and_upgrades_on_import(self):
         from unittest.mock import patch

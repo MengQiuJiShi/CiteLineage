@@ -1,16 +1,19 @@
 """Local paper collection. Edges always run from a cited work to its citing paper."""
 
 import json
+import os
 import re
-from dataclasses import asdict, dataclass, field, replace
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pymupdf
 
 from ..fulltext import find_citation_marker, matching_key, mentions_paper, read_paper
-from ..pdf_reader import save_json
 from ..search import Mode, Record
+from .database import Workspace
 
 
 @dataclass
@@ -25,6 +28,7 @@ class Paper:
     digest: str = ""
     external_id: str = ""
     reference_pool: list[dict] = field(default_factory=list)
+    search_log: list[str] = field(default_factory=list)
 
     @property
     def has_fulltext(self) -> bool:
@@ -44,6 +48,8 @@ class Paper:
             return "仅摘要" if self.paragraphs else "题录"
         if self.paragraphs[0].get("id", "").startswith(("A:html:", "B:html:")):
             return "HTML 正文"
+        if self.paragraphs[0].get("pmcid"):
+            return "PMC 正文"
         return "PDF 正文" if self.path else "在线正文"
 
     @property
@@ -60,6 +66,46 @@ class Edge:
     source: str
     target: str
     items: list[dict]
+
+    # Derived on load and whenever the underlying papers change. Never discard the old evidence.
+    review_reason = ""
+
+    @property
+    def analyzed(self):
+        return self.located and all(row.get("claims") or row.get("reason") for row in self.items)
+
+    @property
+    def located(self):
+        return bool(self.items) and not self.review_reason
+
+
+def review_reason(source, target, items):
+    if not items:
+        return ""
+    body = {p["text"] for p in target.paragraphs}
+    if any(item["paragraph"]["text"] not in body for item in items):
+        return "引用段落与当前正文不一致。请重新检索引用方参考文献，旧结果保留待核对。"
+    marker = (
+        find_citation_marker(target.references, matching_key(source.title)) if target.references else None
+    )
+    if marker is not None:
+        for item in items:
+            row = item["paragraph"]
+            if not mentions_paper(row["text"], marker, row) or (
+                isinstance(marker, tuple)
+                and str(row.get("citation_marker", "")).isdigit()
+                and str(row["citation_marker"]) != marker[0]
+            ):
+                return "原引用标记与按题名匹配的参考条目冲突。请核对编号、作者和年份，旧结果暂不用于分析。"
+    for item in items:
+        for claim in item.get("claims", []):
+            for ref in claim.get("evidence", []):
+                role, _, suffix = ref["id"].partition(":")
+                paper = source if role == "A" else target
+                hits = [p for p in paper.paragraphs if ref["quote"] in p["text"]]
+                if len(hits) != 1 and not any(p["id"].partition(":")[2] == suffix for p in hits):
+                    return "旧证据无法在当前段落中定位，请核对论文版本。"
+    return ""
 
 
 def _digest(path: Path) -> str:
@@ -80,7 +126,7 @@ def _paper_from_pdf(path: Path, digest: str) -> Paper:
         title = ""
         for i in range(min(len(lines), 40)):
             for size in range(1, min(6, len(lines) - i + 1)):
-                candidate = " ".join(lines[i : i + size])
+                candidate = re.sub(r"(?<=[A-Z])- (?=[A-Z])", "", " ".join(lines[i : i + size]))
                 if matching_key(candidate) == title_key:
                     title = candidate
                     break
@@ -89,11 +135,15 @@ def _paper_from_pdf(path: Path, digest: str) -> Paper:
         title = title or (meta.get("title") or "").strip() or title_key or path.stem
         author = (meta.get("author") or "").strip()
         date = re.search(r"arXiv:[^\n]*?\b((?:19|20)\d{2})\b", front)
-        year = date[1] if date else ""
-    return Paper(digest[:20], title, author, year, paragraphs, str(path), references, digest)
+        # The date next to an arXiv watermark can be years after the initial preprint.
+        preprint = re.search(r"arXiv:\s*(\d{2})(?:0[1-9]|1[012])\.\d{4,5}", front, re.I)
+        year = "20" + preprint[1] if preprint else (date[1] if date else "")
+        identifier = re.search(r"(?im)^\s*arXiv:\s*(\d{4}\.\d{4,5})(?:v\d+)?\s+\[", front)
+        external_id = "arxiv:" + identifier[1] if identifier else ""
+    return Paper(digest[:20], title, author, year, paragraphs, str(path), references, digest, external_id)
 
 
-def _marker_text(text, marker):
+def _marker_text(text, marker, paragraph=None):
     if isinstance(marker, re.Pattern):
         match = marker.search(text)
         if not match:
@@ -102,14 +152,14 @@ def _marker_text(text, marker):
         if "(" in value and text[match.end() :].startswith(")"):
             value += ")"
         return value
-    return marker[0] if marker and mentions_paper(text, marker) else ""
+    return marker[0] if marker and mentions_paper(text, marker, paragraph) else ""
 
 
 def _citation_items(citing: Paper, marker) -> list[dict]:
     """只保留引用方原文中实际命中的段落。空列表不会产生有原文的连线。"""
     items = []
     for paragraph in citing.paragraphs:
-        value = _marker_text(paragraph["text"], marker)
+        value = _marker_text(paragraph["text"], marker, paragraph)
         if value:
             located = {**paragraph, "citation_marker": value}
             items.append({"paragraph": located, "claims": [], "reason": ""})
@@ -119,36 +169,72 @@ def _citation_items(citing: Paper, marker) -> list[dict]:
 class Library:
     def __init__(self, storage: Path):
         self.storage = Path(storage)
-        self.file = self.storage / "library.json"
+        self.db = Workspace(self.storage)
+        self.file = self.db.path
+        self.revision = 0
+        self._staged = False
         self.papers: dict[str, Paper] = {}
         self.edges: list[Edge] = []
 
     def load(self, seed=None):
+        migrating = not self.file.exists() and self.db.legacy.is_file()
         if self.file.exists():
-            data = json.loads(self.file.read_text(encoding="utf-8-sig"))
-            self.papers = {record["id"]: Paper(**record) for record in data["papers"]}
-            self.edges = [Edge(**record) for record in data["edges"]]
-            if len(self.papers) != len(data["papers"]) or any(
-                e.source not in self.papers or e.target not in self.papers or e.source == e.target
-                for e in self.edges
-            ):
-                raise ValueError("文献库含重复题录或无效的引用端点，请检查 library.json。")
-            return
-        self.papers = {}
-        self.edges = []
-        if seed is not None:
-            seed(self)
-        if self.papers:
+            self.revision, (papers, edges) = self.db.read()
+        elif migrating:
+            raw = self.db.legacy.read_bytes()
+            data = json.loads(raw.decode("utf-8-sig"))
+            papers, edges = data["papers"], data["edges"]
+        else:
+            self.papers = {}
+            self.edges = []
+            if seed is not None:
+                seed(self)
             self.save()
+            return
+        self.papers = {record["id"]: Paper(**record) for record in papers}
+        self.edges = [Edge(**record) for record in edges]
+        if len(self.papers) != len(papers) or any(
+            e.source not in self.papers or e.target not in self.papers or e.source == e.target
+            for e in self.edges
+        ):
+            raise ValueError("文献库含重复题录或无效的引用端点。")
+        self._review_edges()
+        if migrating:
+            # Publish only a verified, closed database. Never replace another writer's database.
+            with TemporaryDirectory(dir=self.storage) as temp:
+                draft = Workspace(self.storage)
+                draft.path = Path(temp) / self.file.name
+                revision = draft.save(self.papers, self.edges, 0, legacy_hash=sha256(raw).hexdigest())
+                os.link(draft.path, self.file)
+                self.revision = revision
+
+    def stage(self):
+        draft = Library(self.storage)
+        draft.papers, draft.edges = deepcopy((self.papers, self.edges))
+        draft.revision = self.revision
+        draft._staged = True
+        return draft
+
+    def publish(self):
+        if not self._staged:
+            raise ValueError("当前文献库不是待提交的工作副本。")
+        self.save()
+        self._staged = False
+        return self
+
+    def neighbors(self, key):
+        if self._staged or not self.revision:
+            return [
+                e.source if e.target == key else e.target for e in self.edges if key in (e.source, e.target)
+            ]
+        return self.db.neighbors(key)
+
+    def _review_edges(self):
+        for edge in self.edges:
+            edge.review_reason = review_reason(self.papers[edge.source], self.papers[edge.target], edge.items)
 
     def save(self):
-        save_json(
-            self.file,
-            {
-                "papers": [asdict(paper) for paper in self.papers.values()],
-                "edges": [asdict(edge) for edge in self.edges],
-            },
-        )
+        self.revision = self.db.save(self.papers, self.edges, self.revision)
 
     def _connect(self, imported: set[str]):
         # items 为空的虚线只来自外部题录。补入全文时允许它升级，已有原文和分析保持不变。
@@ -254,10 +340,11 @@ class Library:
                 existing = existing or (matches[0] if len(matches) == 1 else None)
                 if existing:
                     paper.id = existing.id
-                    paper.external_id = existing.external_id
+                    paper.external_id = existing.external_id or paper.external_id
                     paper.author = existing.author or paper.author
                     paper.year = existing.year or paper.year
                     paper.reference_pool = existing.reference_pool or paper.reference_pool
+                    paper.search_log = existing.search_log
             papers[paper.id] = paper
             if paper.id not in imported:
                 imported.append(paper.id)
@@ -405,7 +492,11 @@ class Library:
             if pair in edge_index:
                 prev = edges[edge_index[pair]]
                 has_claims = any(row.get("claims") for row in prev.items)
-                if not has_claims and items and not prev.items:
+                if (
+                    not has_claims
+                    and items
+                    and (not prev.located or review_reason(papers[key], papers[seed_id], prev.items))
+                ):
                     edges[edge_index[pair]] = Edge(key, seed_id, items)
             else:
                 edge_index[pair] = len(edges)
@@ -444,7 +535,10 @@ class Library:
             self.edges = edges
             try:
                 self._connect(set(imported))
-                self.save()
+                self.edges = [replace(e) for e in self.edges]
+                self._review_edges()
+                if not self._staged:
+                    self.save()
             except Exception:
                 self.papers, self.edges = old_papers, old_edges
                 raise

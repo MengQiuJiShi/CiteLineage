@@ -234,3 +234,6 @@ library.json
 desktop.json
 workspace.lock
 *.log
+
+*.sqlite3
+*.sqlite3-*

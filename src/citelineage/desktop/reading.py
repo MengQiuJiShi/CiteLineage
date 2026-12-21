@@ -190,6 +190,9 @@ class _PaperPane(QWidget):
         role_text = {"A": "被引方 · ", "B": "引用方 · ", "": ""}[role]
         info.addWidget(_label(role_text + paper.content_label, "role"))
         details = " · ".join(str(v) for v in (paper.author, paper.year) if v)
+        if paper.paragraphs and paper.paragraphs[0].get("pmcid"):
+            row = paper.paragraphs[0]
+            details = " · ".join(filter(None, [row["pmcid"], row.get("source"), row.get("license"), details]))
         meta = _label(details, "meta")
         meta.setToolTip(details)
         meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -322,6 +325,11 @@ class _PaperPane(QWidget):
                 continue
             pid = ref.get("id", "")
             start, text = ranges.get(pid.partition(":")[2], (0, ""))
+            if quote not in text:
+                matches = [p for p in self.paper.paragraphs if quote in p["text"]]
+                if len(matches) == 1:
+                    ref = {**ref, **matches[0]}
+                    start, text = ranges.get(ref["id"].partition(":")[2], (0, ""))
             offset = text.find(quote)
             if offset >= 0:
                 # 表格的一段可能包含多行。Qt 的查找无法跨块，改用 UTF-16 偏移量选中原文。

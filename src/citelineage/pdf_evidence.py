@@ -13,7 +13,7 @@ def _candidates(source, target):
     pattern = find_citation_marker(references, title)
     if pattern is None:
         return []
-    hits = [p for p in body if mentions_paper(p["text"], pattern)]
+    hits = [p for p in body if mentions_paper(p["text"], pattern, p)]
     if not hits:
         return []
 

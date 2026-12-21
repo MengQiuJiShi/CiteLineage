@@ -5,9 +5,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..client import ChatClient
-from ..pdf_compare import Compare
+from ..pdf_compare import Compare, TargetMismatch
 from ..pdf_reader import Reader, encode
 from ..pdf_verify import Verify
+from .library import review_reason
 
 DETAILS = """
 markers 标明 B 的各段落中哪条参考文献指向 A。只讨论该文献在当前引用位置的作用。
@@ -55,6 +56,8 @@ def analyze(source, target, items, key: str, memory_dir: Path, progress: Callabl
     cited = _paragraphs(source, "A")
     citing = _paragraphs(target, "B")
     located = _locate(items, citing)
+    if issue := review_reason(source, target, items):
+        raise ValueError(issue)
     api = ChatClient(key)
     progress("正在读取被引论文与笔记…")
     memory = Reader(cited, api, memory_dir)
@@ -66,11 +69,23 @@ def analyze(source, target, items, key: str, memory_dir: Path, progress: Callabl
         def compare_request(messages):
             # 保持通读前缀不变，只在最后一条消息中加入本次引用编号和题名。
             task = json.loads(messages[-1]["content"])
-            task.update({"markers": markers, "title_A": source.title, "title_B": target.title})
+            task.update(
+                {
+                    "markers": {t: markers[t] for t in task["targets"]},
+                    "title_A": source.title,
+                    "title_B": target.title,
+                }
+            )
             task["task"] += DETAILS
             return api([*messages[:-1], {"role": "user", "content": encode(task)}])
 
-        draft = Compare(cited, citing, batch, compare_request, memory, expand=expand)
+        try:
+            draft = Compare(cited, citing, batch, compare_request, memory, expand=expand)
+        except TargetMismatch:
+            progress("模型返回的引用位置不完整，逐段重新核对…")
+            draft = []
+            for paragraph in batch:
+                draft.extend(Compare(cited, citing, [paragraph], compare_request, memory, expand=expand))
         for row in draft:
             if not isinstance(row.get("claims"), list):
                 raise ValueError("引用分析缺少逐条论断。")

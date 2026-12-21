@@ -11,6 +11,10 @@ TASK = """B 引用了 A。逐一分析 targets 里的每个 B 段落，找出 A 
 "statement":"中文说明","evidence":[{"id":"B:p2:8","quote":"原文"},{"id":"A:p3:7","quote":"原文"}]}]}]}"""
 
 
+class TargetMismatch(ValueError):
+    """The model did not return exactly one record per requested paragraph."""
+
+
 def Compare(A_full, B_full, B_citations, api, memory, expand=False):
     # 首轮只带引用上下各一段，依据不足时再回查 B 的全部正文。
     # 目标段在 B 全文里已有正文，因此只重复它的 ID，避免额外复制整段。
@@ -31,8 +35,8 @@ def Compare(A_full, B_full, B_citations, api, memory, expand=False):
     answer = api(messages)
     items = answer.get("items")
     if not isinstance(items, list) or not all(isinstance(row, dict) for row in items):
-        raise ValueError("比较结果缺少逐段记录。")
+        raise TargetMismatch("比较结果缺少逐段记录。")
     returned = [row.get("target") for row in items]
     if len(returned) != len(targets) or any(target not in returned for target in targets):
-        raise ValueError("模型遗漏、重复或添加了引用位置。")
+        raise TargetMismatch("模型遗漏、重复或添加了引用位置。")
     return items

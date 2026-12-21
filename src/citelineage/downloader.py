@@ -25,9 +25,10 @@ from .academic import (
     extract_arxiv_id,
     extract_doi,
     extract_pmcid,
+    extract_pmid,
 )
 from .config import AccountConfig, load_account_config
-from .fulltext import matching_key, read_paper
+from .fulltext import clean_text, matching_key, read_paper
 from .search import Record, SearchError
 
 MAX_PDF_BYTES = 80 * 1024 * 1024
@@ -60,10 +61,44 @@ def _valid_pdf_bytes(payload: bytes) -> bytes | None:
     return trimmed
 
 
+def _matches_paper(data: bytes, record: Record) -> bool:
+    """Check the first page, excluding the bibliography. Do not trust a valid PDF signature alone."""
+    try:
+        with _MUPDF_LOCK, pymupdf.open(stream=data, filetype="pdf") as doc:
+            if doc.needs_pass:
+                return False
+            front = doc[0].get_text()
+    except (RuntimeError, ValueError, IndexError, OSError):
+        return False
+    return _matches_front(front, record)
+
+
+def _matches_front(front: str, record: Record) -> bool:
+    if front:
+        embedded = re.search(r"(?im)^\s*arxiv:\s*(\d{4}\.\d{4,5})(?:v\d+)?\s+\[", front)
+        expected = extract_arxiv_id(record.external_id)
+        if embedded and expected and embedded[1] != expected:
+            return False
+        title = matching_key(record.title)
+        heading = re.split(r"(?im)^\s*(?:abstract|introduction|references|摘要)\b", front[:850], maxsplit=1)[
+            0
+        ]
+        lead = matching_key(clean_text(heading))
+        if not title or not lead:
+            return False
+        if f" {title} " in f" {lead} ":
+            return True
+        # Allow differences in PDF word breaks and hyphenation.
+        compact = title.replace(" ", "")
+        return len(compact) >= 14 and compact in lead.replace(" ", "")
+    return False
+
+
 def _safe_filename(record: Record, digest_hex: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "_", record.title).strip("_")[:48] or "paper"
     prefix = f"{record.year}_" if record.year and record.year.isdigit() else ""
-    return f"{prefix}{slug}_{digest_hex[:10]}.pdf"
+    identity = sha256((record.external_id or record.title).encode()).hexdigest()[:12]
+    return f"{prefix}{slug}_{identity}_{digest_hex[:10]}.pdf"
 
 
 class PaperDownloader:
@@ -77,7 +112,7 @@ class PaperDownloader:
         env_path: Path | None = None,
         storage: Path | None = None,
         prefer_file: bool = False,
-        timeout: float = 45.0,
+        timeout: float = 22.0,
         transport: Transport | None = None,
     ):
         self.config = config or load_account_config(env_path, storage=storage, prefer_file=prefer_file)
@@ -160,7 +195,9 @@ class PaperDownloader:
                     urls.append(pdf)
         return urls
 
-    def resolve_candidates(self, seed: Record) -> list[tuple[str, str, dict[str, str]]]:
+    def resolve_candidates(
+        self, seed: Record, meta: WorkMeta | None = None
+    ) -> list[tuple[str, str, dict[str, str]]]:
         """按 arXiv → PMC → 开放获取 → 出版商 API / 校园网直链 的顺序生成候选下载列表。"""
         arxiv_urls: list[tuple[str, str, dict[str, str]]] = []
         oa_urls: list[tuple[str, str, dict[str, str]]] = []
@@ -195,11 +232,11 @@ class PaperDownloader:
         if direct_arxiv:
             push(arxiv_urls, "arXiv", f"https://arxiv.org/pdf/{direct_arxiv}.pdf")
 
-        meta: WorkMeta | None = None
-        try:
-            meta = self.provider.resolve_work(seed)
-        except SearchError:
-            meta = None
+        if meta is None:
+            try:
+                meta = self.provider.resolve_work(seed)
+            except SearchError:
+                meta = None
 
         doi = (meta.doi if meta else "") or extract_doi(seed.external_id)
         arxiv_id = direct_arxiv or (meta.arxiv_id if meta else "")
@@ -277,31 +314,64 @@ class PaperDownloader:
 
         return arxiv_urls + oa_urls + publisher_urls
 
+    def _sources(self, seed, meta):
+        # Try already known links before spending time on secondary lookups.
+        aid = extract_arxiv_id(seed.external_id) or (meta.arxiv_id if meta else "")
+        seen = set()
+        if aid:
+            for suffix in ("", ".pdf"):
+                url = f"https://arxiv.org/pdf/{aid}{suffix}"
+                seen.add(url)
+                yield "arXiv", url, {"Accept": "application/pdf"}
+        if meta:
+            for url in meta.pdf_urls:
+                if url.startswith("https://") and url not in seen:
+                    seen.add(url)
+                    yield "开放获取", url, {"Accept": "application/pdf"}
+        for candidate in self.resolve_candidates(seed, meta):
+            if candidate[1] not in seen:
+                yield candidate
+
     def download(
         self,
         seed: Record,
         dest_dir: Path,
         *,
         progress: Callable[[str], None] | None = None,
+        meta: WorkMeta | None = None,
     ) -> DownloadResult:
         """依次尝试候选源下载并验证 PDF，成功后原子写入 dest_dir。"""
         if progress:
             progress("正在定位 arXiv 与开放获取全文链接…")
-        candidates = self.resolve_candidates(seed)
-        if not candidates:
-            raise DownloadError("未找到该论文的 arXiv 或开放获取 PDF 链接，请手动下载后点击“导入全文 PDF”。")
-
+        candidates = self._sources(seed, meta)
+        mismatch = False
         target_dir = Path(dest_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         network_failed = False
         auth_failed = False
 
+        pattern = _safe_filename(seed, "*")
+        for cached in target_dir.glob(pattern):
+            if not cached.is_file() or cached.stat().st_size > MAX_PDF_BYTES:
+                continue
+            data = _valid_pdf_bytes(cached.read_bytes())
+            if (
+                data
+                and _safe_filename(seed, sha256(data).hexdigest()) == cached.name
+                and _matches_paper(data, seed)
+            ):
+                return DownloadResult(cached, "本地缓存")
         for source, url, extra_headers in candidates:
             if progress:
                 progress(f"正在尝试从 {source} 下载全文 PDF…")
             headers = {"User-Agent": self.config.user_agent()}
             headers.update(extra_headers)
-            request = Request(url, headers=headers)
+            request = Request(url)
+            for name, value in headers.items():
+                if name.lower() in {"authorization", "x-els-apikey", "x-els-insttoken"}:
+                    request.add_unredirected_header(name, value)
+                else:
+                    request.add_header(name, value)
             try:
                 status, _, payload = self._transport(request, self.timeout)
             except HTTPError as err:
@@ -322,9 +392,12 @@ class PaperDownloader:
             if pdf_bytes is None:
                 continue
 
+            if not _matches_paper(pdf_bytes, seed):
+                mismatch = True
+                continue
             digest = sha256(pdf_bytes).hexdigest()
             final_path = target_dir / _safe_filename(seed, digest)
-            if final_path.is_file():
+            if final_path.is_file() and final_path.read_bytes() == pdf_bytes:
                 return DownloadResult(final_path, source)
 
             temp_path = ""
@@ -341,6 +414,8 @@ class PaperDownloader:
                 raise
             return DownloadResult(final_path, source)
 
+        if mismatch:
+            raise DownloadError("候选 PDF 首页题名或编号无法核实，已跳过，未绑定到文献库。")
         if network_failed and not auth_failed:
             raise DownloadError("连接全文服务器失败，请检查网络连接或在设置中配置 HTTP/HTTPS 代理。")
         raise DownloadError(
@@ -373,7 +448,7 @@ class PaperDownloader:
     ) -> tuple[Path | None, list[dict], list[str], str]:
         """优先下载本地 PDF 提取全文；若出版商封锁 PDF，则回退至 Europe PMC 在线全文或在线通览内容。"""
         try:
-            dl = self.download(seed, dest_dir, progress=progress)
+            dl = self.download(seed, dest_dir, progress=progress, meta=meta)
             with _MUPDF_LOCK:
                 _, paragraphs, refs = read_paper(dl.path, "B")
             if paragraphs:
@@ -382,12 +457,16 @@ class PaperDownloader:
             pass
 
         pmcid = (meta.pmcid if meta else "") or extract_pmcid(seed.external_id)
-        if not pmcid and meta and (meta.doi or meta.pmid):
-            pmcid = self._lookup_europe_pmc_pmcid(meta.doi, meta.pmid)
+        if not pmcid:
+            doi = meta.doi if meta else extract_doi(seed.external_id)
+            pmid = meta.pmid if meta else extract_pmid(seed.external_id)
+            if doi or pmid:
+                pmcid = self._lookup_europe_pmc_pmcid(doi, pmid)
+        pmc_paragraphs = []
         if pmcid:
-            pmc_paragraphs = self.provider.fetch_europe_pmc_paragraphs(pmcid)
+            pmc_paragraphs, provider_name = self.provider.fetch_pmc_text(pmcid)
             if any(p["section"] != "Abstract" for p in pmc_paragraphs):
-                return None, pmc_paragraphs, [], "Europe PMC 在线全文"
+                return None, pmc_paragraphs, [], f"{provider_name} 在线正文"
 
         if pmc_paragraphs:
             overview_fallback = pmc_paragraphs[0]["text"]

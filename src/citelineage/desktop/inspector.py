@@ -1,6 +1,7 @@
 """Right-hand reading pane for an individual paper or a single citation."""
 
 import re
+from collections import Counter
 from difflib import SequenceMatcher
 
 from PySide6.QtCore import QPointF, QSize, Qt, Signal
@@ -8,8 +9,26 @@ from PySide6.QtGui import QColor, QPainter, QTextCharFormat, QTextLayout, QTextO
 from PySide6.QtWidgets import QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from ..fulltext import mentions_paper
-from .graph import authors
+from .graph import authors, relation
 from .style import GRAY, GREEN, INK, MINT, box, button, font, icon, label, line
+
+
+def summarize_edges(edges):
+    """Count each work once per role. Never include claims pending review."""
+    roles = Counter()
+    located = supported = 0
+    for edge in edges:
+        if not edge.located:
+            continue
+        located += len(edge.items)
+        kinds = dict.fromkeys(c["relation"] for row in edge.items for c in row["claims"])
+        if kinds:
+            supported += 1
+            roles.update(kinds.keys())
+    text = f"正文定位 {located} 处 · {supported}/{len(edges)} 篇有可核验论断"
+    if roles:
+        text += "\n按论文统计（可重叠）  " + "  ".join(f"{name} {n}" for name, n in roles.most_common())
+    return text
 
 
 def common_phrase(quotes):
@@ -160,7 +179,8 @@ class Inspector(QWidget):
 
     def new_body(self):
         self.body, self.rows = box(True, 0, (21, 18, 21, 18))
-        self.body.setStyleSheet("background:white;")
+        self.body.setObjectName("inspectorBody")
+        self.body.setStyleSheet("#inspectorBody { background:white; }")
         self.scroll.setWidget(self.body)
         self.scroll.verticalScrollBar().setValue(0)
 
@@ -186,7 +206,7 @@ class Inspector(QWidget):
         self.edge = edge
         self.source = library.papers[edge.source]
         self.target = library.papers[edge.target]
-        if not edge.items:
+        if not edge.located:
             self.show_pending()
             return
         self.item = edge.items[index]
@@ -300,7 +320,8 @@ class Inspector(QWidget):
         self.add(line(), 16)
         self.add(
             label(
-                "这条虚线来自检索结果。尚未在 B 的正文中定位到对应引文，暂时无法分析。请补充 PDF 或核对参考文献。",
+                self.edge.review_reason
+                or "这条虚线来自检索结果。尚未在 B 的正文中定位到对应引文，暂时无法分析。请补充 PDF 或核对参考文献。",
                 15,
                 wrap=True,
             ),
@@ -362,8 +383,12 @@ class Inspector(QWidget):
         )
         for ref in refs:
             role = "A  被引方" if ref["id"].startswith("A:") else "B  引用方"
+            paper = self.source if ref["id"].startswith("A:") else self.target
+            matches = [p for p in paper.paragraphs if ref["quote"] in p["text"]]
+            position = matches[0] if len(matches) == 1 else ref
+            role += " · " + position["id"].partition(":")[2]
             row, bar = box(gap=5)
-            bar.addWidget(label(role + "  ·  " + ref.get("section", ref["id"]), 13, True, GRAY, True), 1)
+            bar.addWidget(label(role + "  ·  " + position.get("section", ref["id"]), 13, True, GRAY, True), 1)
             jump = button(symbol="external", tip="在原文中定位此证据", size=16)
             jump.setFixedSize(24, 24)
             jump.clicked.connect(lambda checked, selected=ref: self.read_evidence(selected))
@@ -420,20 +445,52 @@ class Inspector(QWidget):
             if upstream and (self.discovery_enabled or bool(paper.references)):
                 more = button(
                     "在线查找",
-                    tip="读取本文末尾全部 References（未下载时先自动下载 PDF），用内置 API 精选前 15 篇上图，其余缓存至引用库",
+                    tip="配置密钥后，DeepSeek 校准题录、选择检索工具并结合引文和摘要筛选。无密钥时使用本地规则。",
                     style="link",
                 )
                 more.setEnabled(not self.busy)
                 more.clicked.connect(lambda: self.discover.emit("references", paper.id))
                 group.layout().addWidget(more)
             self.add(group, 10)
+            if upstream and edges:
+                self.add(label(summarize_edges(edges), 14, True, color=GREEN, wrap=True), 10)
+            if upstream and paper.search_log:
+                details = label("\n".join(paper.search_log), 13, color=GRAY, wrap=True)
+                details.hide()
+                toggle = button("查看检索过程", style="link")
+                toggle.setCheckable(True)
+                toggle.toggled.connect(details.setVisible)
+                toggle.toggled.connect(
+                    lambda on, b=toggle: b.setText("收起检索过程" if on else "查看检索过程")
+                )
+                self.add(toggle, 4)
+                self.add(details, 6)
+            if upstream and self.download_enabled and paper.references:
+                self.add(
+                    label(
+                        "在线查找会使用已配置的 DeepSeek 识别、筛选，必要时额外调用一次补查。",
+                        13,
+                        color=GRAY,
+                        wrap=True,
+                    ),
+                    8,
+                )
+                quick = button(
+                    "快速查找 3 篇 · 不调用模型",
+                    tip="优先查找有正文引文和直接编号的文献。其余保留在引用库，不调用大模型。",
+                    style="outline",
+                    color=GREEN,
+                )
+                quick.setEnabled(not self.busy)
+                quick.clicked.connect(lambda: self.discover.emit("quick", paper.id))
+                self.add(quick, 10)
             if upstream and paper.has_fulltext:
                 ready_edges = [
                     e
                     for e in edges
-                    if e.items and e.source in library.papers and library.papers[e.source].has_fulltext
+                    if e.located and e.source in library.papers and library.papers[e.source].has_fulltext
                 ]
-                pending_analysis = [e for e in ready_edges if not any(i.get("claims") for i in e.items)]
+                pending_analysis = [e for e in ready_edges if not e.analyzed]
                 target_count = len(pending_analysis) or len(ready_edges)
                 if ready_edges:
                     btn_label = (
@@ -443,7 +500,7 @@ class Inspector(QWidget):
                     )
                     batch_btn = button(
                         btn_label,
-                        tip="进入 Part 2：依次通读各篇可读/已下载参考文献生成笔记，并回查主论文分析具体借鉴关系与更新地图",
+                        tip="通读被引论文正文并回查主论文，更新证据卡与地图。仅摘要和题录会跳过。",
                         style="primary",
                         color="white",
                     )
@@ -455,7 +512,7 @@ class Inspector(QWidget):
                 row, bar = box(gap=5)
                 bar.addWidget(
                     label(
-                        ("" if edge.items else "待核对 · ") + other.content_label + " · " + other.title,
+                        ("" if edge.located else "待核对 · ") + other.content_label + " · " + other.title,
                         15,
                         True,
                         wrap=True,
@@ -466,7 +523,11 @@ class Inspector(QWidget):
                 link.clicked.connect(lambda checked, e=edge: self.select.emit((e.source, e.target)))
                 bar.addWidget(link)
                 self.add(row, 2)
-                self.add(label(authors(other), 13, color=GRAY, wrap=True), 13)
+                self.add(label(relation(edge) + "  ·  " + authors(other), 13, color=GRAY, wrap=True), 6)
+                if upstream and edge.located:
+                    first = next((c for item in edge.items for c in item["claims"]), None)
+                    if first:
+                        self.add(label(first["statement"], 14, wrap=True), 12)
             if not edges:
                 self.add(label("本地文献库暂无记录", 13, color=GRAY), 13)
             if upstream and paper.reference_pool:

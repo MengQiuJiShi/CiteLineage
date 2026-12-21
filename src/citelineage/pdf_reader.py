@@ -47,7 +47,8 @@ def Reader(A_full, api, memory_dir):
     # 只缓存 A 的阅读记录。更换论文、模型或通读提示词后，自动使用新的文件。
     messages = prefix(A_full)
     fingerprint = hashlib.sha256(encode([api.model, messages]).encode()).hexdigest()
-    path = Path(memory_dir) / (fingerprint + ".json")
+    store = memory_dir if hasattr(memory_dir, "save_note") else None
+    path = None if store else Path(memory_dir) / (fingerprint + ".json")
     ids = {p["id"] for p in A_full}
     if not ids:
         raise ValueError("A 没有可阅读的段落。")
@@ -71,7 +72,11 @@ def Reader(A_full, api, memory_dir):
                 return False
         return bool(data["notes"])
 
-    if path.exists():
+    if store:
+        saved = store.note(fingerprint)
+        if valid(saved):
+            return saved
+    elif path.exists():
         try:
             saved = json.loads(path.read_text(encoding="utf-8"))
             if valid(saved):
@@ -79,7 +84,13 @@ def Reader(A_full, api, memory_dir):
         except (ValueError, UnicodeError):
             pass  # 记录损坏时重新通读。
     notes = api(messages)
+    # Reject a whole point if even one of its source IDs is ungrounded.
+    if not valid(notes) and isinstance(notes, dict) and isinstance(notes.get("notes"), list):
+        notes = {"notes": [note for note in notes["notes"] if valid({"notes": [note]})]}
     if not valid(notes):
         raise ValueError("阅读记录为空、格式错误或引用了不存在的段落。")
-    save_json(path, notes)
+    if store:
+        store.save_note(fingerprint, notes)
+    else:
+        save_json(path, notes)
     return notes

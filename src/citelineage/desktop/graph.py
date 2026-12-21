@@ -48,7 +48,7 @@ class _NodeVisual:
 
 
 def relation(edge):
-    if not edge.items:
+    if not edge.located:
         return "待核对"
     types = list(dict.fromkeys(claim["relation"] for item in edge.items for claim in item["claims"]))
     if len(types) == 1:
@@ -64,7 +64,7 @@ def relation(edge):
 
 
 def authors(paper):
-    return " · ".join(filter(None, [paper.author, paper.year])) or ("本地 PDF" if paper.path else "题录")
+    return " · ".join(filter(None, [paper.author, paper.year])) or paper.content_label
 
 
 def _wrap_title(text: str, metrics: QFontMetricsF, max_width: float, max_lines: int) -> list[str]:
@@ -251,7 +251,7 @@ class CitationMap(QWidget):
             or (self.preset.center if self.preset.center in self.papers else "")
             or max(
                 self.papers,
-                key=lambda k: (degrees[k], bool(self.papers[k].paragraphs), self.papers[k].year, k),
+                key=lambda k: (degrees[k], self.papers[k].has_fulltext, self.papers[k].year, k),
             )
         )
         self.center = center
@@ -598,12 +598,12 @@ class CitationMap(QWidget):
             tip = ""
             if len(target) == 1:
                 paper = self.papers[target[0]]
-                status = "已导入全文" if paper.paragraphs else "仅题录（可在右侧详情一键下载全文）"
+                status = paper.content_label
                 tip = f"{paper.title}\n{status} · 单击查看详情，拖拽调整位置，双击聚焦"
             elif target:
                 edge = next((e for e in self.edges if (e.source, e.target) == target), None)
                 if edge:
-                    verb = "被" if edge.items else "待核对 · 可能被"
+                    verb = "被" if edge.located else "待核对 · 可能被"
                     tip = f"{self.papers[target[0]].title}\n{verb} {self.papers[target[1]].title} 引用"
             self.setToolTip(tip)
             self.update()
@@ -655,7 +655,7 @@ class CitationMap(QWidget):
         meta_font = font(12)
         meta_metrics = QFontMetricsF(meta_font)
         raw_byline = authors(paper)
-        badge = "核心" if main else ("全文" if paper.paragraphs else "")
+        badge = "核心" if main else ("全文" if paper.has_fulltext else paper.content_label)
         badge_w = (QFontMetricsF(font(11, True)).horizontalAdvance(badge) + 14.0) if badge else 0.0
         byline_budget = max(70.0, max_w - (badge_w + 8.0 if badge and self.show_names else 0.0))
         byline = meta_metrics.elidedText(raw_byline, Qt.TextElideMode.ElideRight, int(byline_budget))
@@ -762,7 +762,7 @@ class CitationMap(QWidget):
                 return 3
             if pair in spotlight_edges:
                 return 2
-            return 1 if e.items else 0
+            return 1 if e.located else 0
 
         for edge in sorted(self.edges, key=edge_layer):
             self.draw_link(p, edge, center_pos, focus_node, spotlight_edges)
@@ -798,16 +798,20 @@ class CitationMap(QWidget):
             color = QColor(GREEN)
             width = 3.1
         elif highlighted:
-            color = QColor("#158574" if edge.items else "#5D8F87")
+            color = QColor("#158574" if edge.located else "#5D8F87")
             width = 2.2
         else:
-            color = QColor("#5C8690" if edge.items else "#8BA3AC")
+            color = QColor("#5C8690" if edge.located else "#8BA3AC")
             if dimmed:
                 color.setAlpha(85)
             else:
-                color.setAlpha(220 if edge.items else 185)
-            width = 1.75 if edge.items else 1.45
+                color.setAlpha(220 if edge.located else 185)
+            width = 1.75 if edge.located else 1.45
 
+        if edge.located and not active and any(row["claims"] for row in edge.items):
+            color = QColor("#087D68")
+            color.setAlpha(80 if dimmed else 255)
+            width = 3.0
         if self.overview and key in self.preset.bends:
             x1, y1, x2, y2 = self.preset.bends[key]
             c1, c2 = a + QPointF(x1, y1), b + QPointF(x2, y2)
@@ -869,7 +873,7 @@ class CitationMap(QWidget):
         path.cubicTo(c1, c2, base + end_dir * 2.0)
 
         pen = QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-        if not edge.items:
+        if not edge.located:
             pen.setStyle(Qt.PenStyle.CustomDashLine)
             pen.setDashPattern([4.5, 4.0])
         p.setPen(pen)
@@ -888,9 +892,10 @@ class CitationMap(QWidget):
         if active:
             center_pt = path.pointAtPercent(0.5)
             name = relation(edge)
-            p.setFont(font(13, True))
-            tag_w = p.fontMetrics().horizontalAdvance(name) + 18
-            tag = QRectF(center_pt.x() - tag_w / 2, center_pt.y() - 12, tag_w, 24)
+            scale = max(1.0, min(3.0, 1.0 / self.transform.m11()))
+            p.setFont(font(round(13 * scale), True))
+            tag_w = p.fontMetrics().horizontalAdvance(name) + 18 * scale
+            tag = QRectF(center_pt.x() - tag_w / 2, center_pt.y() - 12 * scale, tag_w, 24 * scale)
             p.setPen(QPen(QColor(GREEN), 1.2))
             p.setBrush(QColor("#FFFFFF"))
             p.drawRoundedRect(tag, 7, 7)

@@ -6,8 +6,11 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import ProxyHandler, Request, build_opener
@@ -189,10 +192,28 @@ def default_transport(proxy: str = "") -> Transport:
     opener = make_opener(proxy)
 
     def send(request: Request, timeout: float) -> tuple[int, dict[str, str], bytes]:
-        with opener.open(request, timeout=timeout) as response:
-            status = getattr(response, "status", 200) or 200
-            headers = {k.lower(): v for k, v in response.headers.items()}
-            return status, headers, response.read()
+        deadline = monotonic() + max(10, 2 * timeout)
+        limit = 80 * 1024 * 1024
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                status = getattr(response, "status", 200) or 200
+                headers = {k.lower(): v for k, v in response.headers.items()}
+                length = headers.get("content-length", "")
+                if length.isdecimal() and int(length) > limit:
+                    raise OSError("响应文件超过 80 MiB")
+                data = bytearray()
+                # The socket timeout alone does not stop a trickling transfer.
+                while chunk := response.read1(128 * 1024):
+                    if monotonic() > deadline:
+                        raise TimeoutError("传输超时")
+                    if len(data) + len(chunk) > limit:
+                        raise OSError("响应文件超过 80 MiB")
+                    data.extend(chunk)
+                if length.isdecimal() and len(data) != int(length):
+                    raise OSError("文件传输不完整")
+                return status, headers, bytes(data)
+        except HTTPException as error:
+            raise OSError("文件传输中断") from error
 
     return send
 
@@ -207,7 +228,7 @@ class AcademicProvider:
         env_path: Path | None = None,
         storage: Path | None = None,
         prefer_file: bool = False,
-        timeout: float = 20.0,
+        timeout: float = 9.0,
         transport: Transport | None = None,
     ):
         self.config = config or load_account_config(env_path, storage=storage, prefer_file=prefer_file)
@@ -616,24 +637,60 @@ class AcademicProvider:
                     break
         return ordered
 
+    def fetch_pmc_text(self, pmcid: str) -> tuple[list[dict], str]:
+        """Read a single identified, openly licensed JATS article. Do not assume every PMC record is open."""
+        clean = extract_pmcid(pmcid)
+        if not clean:
+            return [], ""
+        oai = (
+            "https://pmc.ncbi.nlm.nih.gov/api/oai/v1/mh/?verb=GetRecord"
+            f"&identifier=oai:pubmedcentral.nih.gov:{clean[3:]}&metadataPrefix=pmc"
+        )
+        europe = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{clean}/fullTextXML"
+        for source, url in (("PMC OAI-PMH", oai), ("Europe PMC", europe)):
+            try:
+                raw = self._request_bytes(url, allow_404=True)
+                if not raw:
+                    continue
+                root = ET.fromstring(raw)
+            except (SearchError, ET.ParseError):
+                continue
+            for element in root.iter():
+                element.tag = element.tag.rsplit("}", 1)[-1]
+            article = root if root.tag == "article" else root.find("./GetRecord/record/metadata/article")
+            if article is None:
+                continue
+            meta = article.find("./front/article-meta")
+            if meta is None or not any(
+                node.get("pub-id-type") in ("pmc", "pmcid", "pmcaid")
+                and (node.text or "").strip().upper().removeprefix("PMC") == clean[3:]
+                for node in meta.findall("article-id")
+            ):
+                continue
+            license_url = next(
+                (
+                    el.get("{http://www.w3.org/1999/xlink}href", "")
+                    for el in meta.findall("permissions/license")
+                    if el.get("{http://www.w3.org/1999/xlink}href")
+                ),
+                "",
+            )
+            if not re.fullmatch(
+                r"https?://creativecommons\.org/(?:licenses/by|publicdomain/zero)/[0-9.]+/?", license_url
+            ):
+                continue
+            paragraphs = self._jats_paragraphs(article)
+            for row in paragraphs:
+                row.update(source=source, pmcid=clean, license=license_url)
+            if paragraphs:
+                return paragraphs, source
+        return [], ""
+
     def fetch_europe_pmc_paragraphs(self, pmcid: str) -> list[dict]:
-        """当论文具有开放 PMCID 时，支持直接在线拉取 JATS XML 全文段落供 Part 2 精读。"""
-        clean_pmc = extract_pmcid(pmcid)
-        if not clean_pmc:
-            return []
-        url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{clean_pmc}/fullTextXML"
-        try:
-            raw_xml = self._request_bytes(url, allow_404=True)
-        except SearchError:
-            return []
-        if not raw_xml:
-            return []
-        try:
-            root = ET.fromstring(raw_xml)
-        except ET.ParseError:
-            return []
-        for elem in root.iter():
-            elem.tag = elem.tag.rsplit("}", 1)[-1]
+        return self.fetch_pmc_text(pmcid)[0]
+
+    @staticmethod
+    def _jats_paragraphs(root):
         paragraphs: list[dict] = []
 
         abstract_el = root.find(".//abstract")
@@ -641,7 +698,7 @@ class AcademicProvider:
             abs_txt = " ".join("".join(abstract_el.itertext()).split()).strip()
             if len(abs_txt) >= 30:
                 paragraphs.append(
-                    {"id": f"B:p1:{len(paragraphs) + 1}", "section": "Abstract", "text": abs_txt}
+                    {"id": f"B:xml:{len(paragraphs) + 1}", "section": "Abstract", "text": abs_txt}
                 )
 
         def walk_sec(node, sec_name: str):
@@ -658,7 +715,7 @@ class AcademicProvider:
                     if len(txt) >= 20:
                         paragraphs.append(
                             {
-                                "id": f"B:p1:{len(paragraphs) + 1}",
+                                "id": f"B:xml:{len(paragraphs) + 1}",
                                 "section": sec_name or "Body",
                                 "text": txt,
                             }
@@ -874,22 +931,23 @@ class AcademicProvider:
             hit = self._resolve_by_identifier(direct_id)
             return [hit.record] if hit is not None else []
 
-        errors: list[SearchError] = []
-        for backend in (
-            lambda: self.search_openalex_works(text, limit=limit),
-            lambda: self.search_s2_works(text, limit=limit),
-            lambda: self.search_arxiv(text, limit=limit),
-        ):
+        # An exact title can return immediately. Otherwise combine ranked results from all sources.
+        def fetch(backend):
             try:
-                works = backend()
-                if works:
-                    return [w.record for w in works[:limit]]
-            except SearchError as err:
-                errors.append(err)
+                return backend(text, limit=limit), None
+            except SearchError as exc:
+                return [], exc
 
-        if errors and len(errors) == 3:
-            raise errors[0]
-        return []
+        primary, error = fetch(self.search_openalex_works)
+        target = matching_key(text)
+        groups = [primary]
+        if not any(matching_key(w.record.title) == target for w in primary):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(fetch, (self.search_s2_works, self.search_arxiv)))
+            if error and all(exc for _, exc in results):
+                raise error
+            groups.extend(works for works, _ in results)
+        return merge_search_results(groups, text, limit)
 
     def references(self, seed: Record, *, limit: int = 20) -> list[Record]:
         meta = self.resolve_work(seed)
@@ -936,3 +994,42 @@ class AcademicProvider:
         if oa_error is not None:
             raise oa_error
         return []
+
+
+def merge_search_results(groups, query, limit):
+    """Fuse ranks across providers. A title alone cannot establish paper identity."""
+    aliases = {}
+    ranked = {}
+    target = matching_key(query)
+    for works in groups:
+        counted = set()
+        for rank, work in enumerate(works):
+            r = work.record
+            doi = extract_doi(work.doi or r.external_id)
+            aid = extract_arxiv_id(work.arxiv_id or r.external_id)
+            ids = [r.external_id.casefold()]
+            if doi:
+                ids.append("doi:" + doi)
+            if aid:
+                ids.append("arxiv:" + aid)
+            if work.pmid:
+                ids.append("pmid:" + work.pmid)
+            if work.pmcid:
+                ids.append("pmcid:" + work.pmcid.upper())
+            key = next((aliases[v] for v in ids if v in aliases), ids[0])
+            if key in ranked and doi and ranked[key][2] and ranked[key][2] != doi:
+                key = "doi:" + doi
+            for alias in ids:
+                aliases.setdefault(alias, key)
+            if key not in ranked:
+                ranked[key] = [r, 0.0, doi]
+            elif doi and not ranked[key][2]:
+                ranked[key][0] = r
+                ranked[key][2] = doi
+            if key not in counted:
+                ranked[key][1] += 1 / (20 + rank)
+                counted.add(key)
+    ordered = sorted(
+        ranked.values(), key=lambda hit: (matching_key(hit[0].title) == target, hit[1]), reverse=True
+    )
+    return [item[0] for item in ordered[:limit]]

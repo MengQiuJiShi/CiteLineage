@@ -1,5 +1,7 @@
 # CiteLineage
 
+桌面版首次打开会自动迁移至 SQLite，保留原 JSON。在搜索框输入 `正文:attention` 可搜索已入库段落和关系论断。详见[迁移与检索说明](docs/sqlite.md)和[四篇公开论文的盲测记录与限制](docs/blind-test.md)。
+
 An interactive literature map that traces how research methods are reused and adapted, with evidence from the original papers.
 
 CiteLineage 是一个 Python 桌面工具，用来回答“这篇论文具体借鉴了前人工作的哪一部分，原文依据在哪里？”点击文献地图上的连线，可以逐处查看引用段落、核对两篇论文的原文，并区分背景引用、方法沿用、方法改动和结果对比。
@@ -55,7 +57,7 @@ python -m venv .venv
 
 主程序默认启用多源题录检索与全文下载：
 
-- **题录与参考文献数据源**：优先查询 OpenAlex（覆盖主流期刊与会议），自动回退至 Semantic Scholar 与 arXiv Atom 接口；支持按关键词、论文标题、DOI、`arXiv:...`、`PMID` 检索，并查询种子论文直接引用的上游参考文献。
+- **题录与参考文献数据源**：标识符走定向解析。OpenAlex 命中精确题名时直接返回，其余关键词查询并行补搜 Semantic Scholar 和 arXiv，按稳定标识符合并并综合来源排名；支持按关键词、论文标题、DOI、`arXiv:...`、`PMID` 检索，并查询种子论文直接引用的上游参考文献。
 - **全文 PDF 下载优先级**：在论文详情或待核对连线面板点击“在线下载全文”时，按 **arXiv PDF → Europe PMC → OpenAlex / Semantic Scholar / Unpaywall 开放获取直链 → 已配置的出版商全文 API（Elsevier ScienceDirect、Wiley TDM 等）/ 校园网 DOI 直链** 顺序尝试，校验真实 PDF 后自动写入本地 `Downloads/` 并绑定节点、升级实线。
 - **本地 `.env` 凭证配置**：点击桌面端左下角齿轮图标 → **“检索与账户设置 (.env)…”**（或复制 [.env.example](.env.example) 为 `.env`），可按需填写：
   - `CITELINEAGE_EMAIL`：联系邮箱，用于进入 OpenAlex Polite Pool 高速池并启用 Unpaywall 开放全文查询；
