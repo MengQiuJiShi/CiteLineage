@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
-from ..client import ChatClient
+from ..client import ChatClient, InvalidReply
 from ..pdf_compare import Compare, TargetMismatch
 from ..pdf_reader import Reader, encode
 from ..pdf_verify import Verify
@@ -52,6 +52,14 @@ def _locate(items, citing):
 
 
 def analyze(source, target, items, key: str, memory_dir: Path, progress: Callable[[str], None]):
+    try:
+        return _analyze(source, target, items, key, memory_dir, progress)
+    except InvalidReply:
+        progress("模型返回格式异常，复用已有笔记重试一次…")
+        return _analyze(source, target, items, key, memory_dir, progress)
+
+
+def _analyze(source, target, items, key: str, memory_dir: Path, progress: Callable[[str], None]):
     """Return verified records in the original citation order, or raise before committing."""
     cited = _paragraphs(source, "A")
     citing = _paragraphs(target, "B")

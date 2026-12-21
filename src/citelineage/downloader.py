@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
+from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
@@ -33,6 +34,62 @@ from .search import Record, SearchError
 
 MAX_PDF_BYTES = 80 * 1024 * 1024
 _MUPDF_LOCK = threading.RLock()
+
+
+def _acl_pdf(doi):
+    match = re.fullmatch(r"10\.18653/v1/([a-z]\d\d-\d{4}|\d{4}\.[\w.-]+\.\d+)", doi, re.I)
+    if not match:
+        return ""
+    paper = match[1].upper() if match[1][0].isalpha() else match[1].lower()
+    return f"https://aclanthology.org/{paper}.pdf"
+
+
+class _Article(HTMLParser):
+    """Only accept LaTeXML paragraphs from an arXiv article with matching heading."""
+
+    def __init__(self):
+        super().__init__()
+        self.active = False
+        self.tag = self.title = self.section = ""
+        self.rows = []
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        classes = (dict(attrs).get("class") or "").split()
+        if tag == "article" and "ltx_document" in classes:
+            self.active = True
+        if "ltx_bibliography" in classes:
+            self.active = False
+        if self.active and (tag in ("h1", "h2", "h3") or (tag == "p" and "ltx_p" in classes)):
+            self.tag = tag
+            self.parts = []
+        if self.tag and tag == "math":
+            self.parts.append(dict(attrs).get("alttext") or "")
+
+    def handle_data(self, data):
+        if self.tag:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "article":
+            self.active = False
+        if tag != self.tag:
+            return
+        text = " ".join("".join(self.parts).split())
+        self.tag = ""
+        if tag == "h1":
+            self.title = text
+        elif tag != "p":
+            self.section = text
+        elif text and self.section and "abstract" not in self.section.lower():
+            self.rows.append(dict(id=f"B:html:{len(self.rows) + 1}", section=self.section, text=text))
+
+    def verified(self, title):
+        if not title or matching_key(self.title) != matching_key(title):
+            return []
+        if len(self.rows) < 8 or len({p["section"] for p in self.rows}) < 2:
+            return []
+        return self.rows
 
 
 class DownloadError(RuntimeError):
@@ -323,6 +380,10 @@ class PaperDownloader:
                 url = f"https://arxiv.org/pdf/{aid}{suffix}"
                 seen.add(url)
                 yield "arXiv", url, {"Accept": "application/pdf"}
+        acl = _acl_pdf((meta.doi if meta else "") or extract_doi(seed.external_id))
+        if acl:
+            seen.add(acl)
+            yield "ACL Anthology", acl, {"Accept": "application/pdf"}
         if meta:
             for url in meta.pdf_urls:
                 if url.startswith("https://") and url not in seen:
@@ -431,6 +492,8 @@ class PaperDownloader:
         if meta and meta.pdf_urls:
             return True
         doi = (meta.doi if meta else "") or extract_doi(seed.external_id)
+        if _acl_pdf(doi):
+            return True
         if doi.startswith("10.1016/") and self.config.elsevier_api_key:
             return True
         if doi.startswith(("10.1002/", "10.1111/")) and self.config.wiley_tdm_token:
@@ -456,6 +519,20 @@ class PaperDownloader:
         except (DownloadError, ValueError, OSError):
             pass
 
+        aid = extract_arxiv_id(seed.external_id) or (meta.arxiv_id if meta else "")
+        if aid and extract_arxiv_id(aid):
+            try:
+                status, _, raw = self._transport(
+                    Request(f"https://arxiv.org/html/{aid}"), min(self.timeout, 15)
+                )
+                if status == 200:
+                    article = _Article()
+                    article.feed(raw.decode("utf8", "replace"))
+                    article.close()
+                    if rows := article.verified(seed.title):
+                        return None, rows, [], "arXiv HTML 正文"
+            except (ValueError, OSError):
+                pass
         pmcid = (meta.pmcid if meta else "") or extract_pmcid(seed.external_id)
         if not pmcid:
             doi = meta.doi if meta else extract_doi(seed.external_id)

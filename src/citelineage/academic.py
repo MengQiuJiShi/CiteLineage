@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -10,9 +11,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
-from time import monotonic
+from threading import Lock
+from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from .config import AccountConfig, load_account_config
@@ -233,6 +235,9 @@ class AcademicProvider:
     ):
         self.config = config or load_account_config(env_path, storage=storage, prefer_file=prefer_file)
         self.timeout = timeout
+        self._backoff = {}
+        self._crossref_lock = Lock()
+        self._next_crossref = 0.0
         self._transport = transport or default_transport(self.config.http_proxy)
 
     def _request_bytes(
@@ -242,6 +247,15 @@ class AcademicProvider:
         headers: dict[str, str] | None = None,
         allow_404: bool = False,
     ) -> bytes | None:
+        host = urlsplit(url).hostname
+        if host == "api.crossref.org":
+            with self._crossref_lock:
+                wait = max(self._next_crossref, self._backoff.get(host, 0)) - monotonic()
+                if 0 < wait <= 5:
+                    sleep(wait)
+                self._next_crossref = monotonic() + 0.65
+        if monotonic() < self._backoff.get(host, 0):
+            raise SearchError("检索源正在限流，稍后重试。")
         req_headers = {"User-Agent": self.config.user_agent(), "Accept": "*/*"}
         if headers:
             req_headers.update(headers)
@@ -254,6 +268,10 @@ class AcademicProvider:
             if error.code in (401, 403):
                 raise SearchError("检索服务认证失败或密钥无效，请在设置中核对账户凭证。") from None
             if error.code == 429:
+                delay = (error.headers or {}).get("Retry-After", "")
+                self._backoff[host] = monotonic() + (
+                    max(1, int(delay)) if delay.isdecimal() else (4 if host == "api.crossref.org" else 60)
+                )
                 raise SearchError("检索请求过于频繁，请稍后重试或在设置中配置邮箱与 API Key。") from None
             raise SearchError(f"学术检索服务暂时不可用（HTTP {error.code}）。") from None
         except (URLError, TimeoutError, OSError):
@@ -498,6 +516,44 @@ class AcademicProvider:
             )
         return works
 
+    def arxiv_page(self, identifier):
+        aid = extract_arxiv_id(identifier)
+        if not aid:
+            return None
+        raw = self._request_bytes(f"https://arxiv.org/abs/{aid}", allow_404=True)
+        if not raw:
+            return None
+        fields = {}
+        for name, value in re.findall(
+            r'<meta\s+(?:name|property)="([^"]+)"\s+content="([^"]*)"', raw.decode("utf8", "replace"), re.I
+        ):
+            fields.setdefault(name.lower(), []).append(" ".join(html.unescape(value).split()))
+        title = fields.get("citation_title", [""])[0]
+        authors = fields.get("citation_author", [])
+        year = fields.get("citation_date", [""])[0][:4]
+        if not title or not authors or not year.isdigit():
+            return None
+        names = [" ".join(reversed(s.split(", ", 1))) for s in authors]
+        return WorkMeta(
+            Record(title, "arxiv:" + aid, format_authors(names), year),
+            arxiv_id=aid,
+            all_authors=" ".join(names),
+            abstract=fields.get("og:description", [""])[0],
+            is_oa=True,
+        )
+
+    def match_s2_title(self, title, *, limit=1):
+        params = urlencode(
+            {"query": title, "fields": "title,authors,year,externalIds,openAccessPdf,abstract,isOpenAccess"}
+        )
+        data = self._request_json(
+            f"https://api.semanticscholar.org/graph/v1/paper/search/match?{params}",
+            headers=self._s2_headers(),
+            allow_404=True,
+        )
+        rows = (data or {}).get("data")
+        return [m for item in rows if (m := self._parse_s2_work(item))] if isinstance(rows, list) else []
+
     def lookup_arxiv_by_id(self, arxiv_id: str) -> WorkMeta | None:
         clean = extract_arxiv_id(arxiv_id)
         if not clean:
@@ -528,12 +584,17 @@ class AcademicProvider:
         *,
         expected_year: str = "",
         expected_surname: str = "",
+        title_only: bool = False,
     ) -> WorkMeta | None:
         """通过 Crossref 书目反查接口解析无标题简写或排版复杂的单条参考文献。"""
         cleaned = " ".join(raw_citation.split()).strip()
-        if len(cleaned) < 12:
+        if len(cleaned) < (6 if title_only else 12):
             return None
         query_params: dict[str, str | int] = {"query.bibliographic": cleaned[:320], "rows": 2}
+        if title_only:
+            query_params = {"query.title": cleaned[:250], "rows": 8, "select": "DOI,title,author,issued"}
+            if expected_surname:
+                query_params["query.author"] = expected_surname
         if self.config.email and "@" in self.config.email:
             query_params["mailto"] = self.config.email
         data = self._request_json(f"https://api.crossref.org/works?{urlencode(query_params)}", allow_404=True)
@@ -548,6 +609,8 @@ class AcademicProvider:
                 continue
             titles = item.get("title")
             title = str(titles[0]).strip() if isinstance(titles, list) and titles else ""
+            if title_only and matching_key(title).replace(" ", "") != matching_key(cleaned).replace(" ", ""):
+                continue
             raw_doi = str(item.get("DOI") or "").strip()
             doi = extract_doi(raw_doi)
             arxiv_id = extract_arxiv_id(raw_doi)
@@ -572,6 +635,8 @@ class AcademicProvider:
                     full = f"{given} {family}".strip() or family
                     if full:
                         author_names.append(full)
+            if title_only and not (year and surname_key and author_names):
+                continue
             all_auth_str = " ".join(author_names)
             if surname_key and author_names and surname_key not in matching_key(all_auth_str).split():
                 continue

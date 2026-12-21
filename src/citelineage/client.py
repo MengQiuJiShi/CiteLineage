@@ -12,6 +12,10 @@ def encode(data):
     return json.dumps(data, ensure_ascii=False, sort_keys=True)
 
 
+class InvalidReply(RuntimeError):
+    pass
+
+
 class ChatClient:
     """按次注入密钥，不写入提示词、日志或磁盘缓存。"""
 
@@ -63,7 +67,7 @@ class ChatClient:
         except OSError:
             raise RuntimeError("无法连接 DeepSeek，请检查网络后重试。") from None
         except (ValueError, KeyError, IndexError, TypeError):
-            raise RuntimeError("DeepSeek 返回的内容无法解析，请重试。") from None
+            raise InvalidReply("DeepSeek 返回的内容无法解析，请重试。") from None
         if not isinstance(reply, dict):
             raise ValueError("模型未返回有效的 JSON 对象。")
         return reply

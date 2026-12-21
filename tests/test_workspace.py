@@ -106,11 +106,62 @@ class SQLiteTests(unittest.TestCase):
 
 
 class ToolTests(unittest.TestCase):
+    def test_acl_official_pdf(self):
+        from citelineage.downloader import _acl_pdf
+
+        for slug in ("P16-1008", "2024.emnlp-main.1255"):
+            self.assertEqual(_acl_pdf("10.18653/v1/" + slug.lower()), f"https://aclanthology.org/{slug}.pdf")
+        self.assertFalse(_acl_pdf("10.18653/v1/../paper"))
+
     def test_merge_sources_without_collapsing_homonyms(self):
         a = WorkMeta(Record("A paper", "openalex:W1"), doi="10.1234/abc")
         b = WorkMeta(Record("A paper", "doi:10.1234/abc"), doi="10.1234/ABC")
         c = WorkMeta(Record("A paper", "doi:10.1234/other"), doi="10.1234/other")
         self.assertEqual(len(merge_search_results([[a, c], [b]], "paper", 10)), 2)
+
+    def test_model_id_needs_online_identity(self):
+        raw = "Lee et al. An example of matching. 2023."
+        ref = ParsedReference(
+            index=1,
+            raw_text=raw,
+            marker_label="1",
+            items=[{}],
+            first_surname="lee",
+            year="2023",
+            title="An example of matching",
+        )
+        provider = Mock()
+        api = Mock(return_value={"queries": [{"id": 1, "tool": "id", "query": "2303.12345"}]})
+        for title, author, n in [(ref.title, "Lee", 1), ("Other paper", "Lee", 0), (ref.title, "Smith", 0)]:
+            provider.arxiv_page.return_value = WorkMeta(
+                Record(title, "arxiv:2303.12345", author, "2023"), arxiv_id="2303.12345"
+            )
+            matches, left = retry_unresolved([ref], provider, "test", chat_factory=lambda key: api)
+            self.assertEqual((len(matches), len(left)), (n, 1 - n))
+
+    def test_arxiv_landing_page(self):
+        from citelineage.config import AccountConfig
+
+        raw = b'<meta name="citation_title" content="X &amp; Y"><meta name="citation_author" content="Lee, Kim"><meta name="citation_date" content="2024/01/02"><meta property="og:description" content="Sample text">'
+        transport = Mock(return_value=(200, {}, raw))
+        provider = AcademicProvider(AccountConfig(), transport=transport)
+        self.assertIsNone(provider.arxiv_page("file:///example"))
+        hit = provider.arxiv_page("2401.12345")
+        self.assertEqual((hit.record.title, hit.record.year, hit.abstract), ("X & Y", "2024", "Sample text"))
+        transport.assert_called_once()
+
+    def test_html_fallback_requires_body_and_title(self):
+        from citelineage.downloader import _Article
+
+        doc = _Article()
+        doc.feed(
+            '<article class="ltx_document"><h1>Test paper</h1><h2>Abstract</h2><p class="ltx_p">Preview</p>'
+        )
+        self.assertFalse(doc.verified("Test paper"))
+        for section in ("Methods", "Results"):
+            doc.feed(f"<h2>{section}</h2>" + '<p class="ltx_p">A paragraph.</p>' * 5)
+        self.assertEqual(len(doc.verified("Test paper")), 10)
+        self.assertFalse(doc.verified("Different paper"))
 
     def test_keyword_fanout_and_exact_title(self):
         provider = Mock()
