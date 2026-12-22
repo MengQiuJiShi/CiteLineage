@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
-from ..client import ChatClient, InvalidReply
+from ..client import AccountError, ChatClient, InvalidReply
 from ..lineage import claims_by_id, related, synthesize
 from ..pdf_compare import Compare, TargetMismatch
 from ..pdf_reader import Reader, encode
@@ -167,6 +167,8 @@ def summarize(items, key, progress):
         rows = synthesize(items, ChatClient(key), progress)
     except Cancelled:
         raise
+    except AccountError as exc:
+        return [], f"{exc}综合未完成，已保留逐处核验结果。"
     except Exception as exc:
         return [], f"综合分析未完成（{type(exc).__name__}），已保留逐处核验结果。"
     return rows, "" if rows else "没有综合结论通过复核，仅展示逐处核验结果。"

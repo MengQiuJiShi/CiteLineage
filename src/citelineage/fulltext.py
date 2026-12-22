@@ -771,6 +771,13 @@ def read_paper(pdf, label):
     # 常见论文把标题放在第一页，用较大的字。先找最大字号，再拼上相邻的标题行。
     # 这是根据排版做的推测。遇到有封面的期刊，调试时可以先打印 title 核对。
     front = [block for block in blocks if block["page"] == 1 and len(block["text"]) >= 4]
+    if len(front) <= 5 and re.search(
+        r"personal use of this material is permitted", " ".join(b["text"] for b in front), re.I
+    ):
+        second = [b for b in blocks if b["page"] == 2 and len(b["text"]) >= 4]
+        if second and max(b["size"] for b in second) > max(b["size"] for b in front):
+            blocks = [b for b in blocks if b["page"] != 1]
+            front = second
     title = ""
     title_block_ids: set[int] = set()
     if front:
@@ -1003,6 +1010,12 @@ def mentions_paper(text, marker, paragraph=None):
     number, square_only = marker
     if square_only and paragraph and "linked_citations" in paragraph:
         return number in paragraph["linked_citations"]
+    # Some author lists encode institutional superscripts as [1],[2].
+    if paragraph and re.search(
+        r"\b(?:contributions?|affiliations?|authors?)\b|作者贡献", paragraph.get("section", ""), re.I
+    ):
+        if re.search(r"(?:^|,\s+)(?:[A-Z][\w’.-]*\s+){1,4}[A-Z][a-z’.-]+(?:\d+,?)?\[\d+\]", text):
+            return False
     if square_only and paragraph and number in paragraph.get("unlinked_numbers", ()):
         return False
     brackets = r"\[([\d,\s–—-]+)\]" if square_only else r"[\[(]([\d,\s–—-]+)[\])]"

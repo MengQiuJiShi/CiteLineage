@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 
 from .academic import AcademicProvider, WorkMeta
+from .desktop.library import Paper, review_reason
 from .downloader import _MUPDF_LOCK, DownloadError
 from .fulltext import matching_key
 from .ref_extractor import (
@@ -62,7 +63,7 @@ def score(ref, title, interests):
 
     text = " ".join(i["paragraph"]["text"] for i in ref.items)
     a = terms(title + " " + text)
-    b = terms(ref.title + " " + ref.overview[:360])
+    b = terms(ref.title + " " + ref.overview)
     related = len(a & b) / max(1, math.sqrt(len(a) * len(b)))
     clues = (" ".join(ref.sections) + " " + text).casefold()
     patterns = (
@@ -96,6 +97,97 @@ def reason(exc):
     return "处理失败（" + type(exc).__name__ + "），请核对文献后重试"
 
 
+def body_preview(rows, ref):
+    """Scan the body, preferring methods, results and passages related to the citation."""
+    query = set(matching_key(" ".join(i["paragraph"]["text"] for i in ref.items)).split())
+    candidates = []
+    for row in rows:
+        section = row.get("section", "")
+        text = " ".join(row.get("text", "").split())
+        if not text or re.search(r"abstract|summary|摘要|概要|references|bibliography", section, re.I):
+            continue
+        words = {w for w in matching_key(text).split() if len(w) > 3}
+        weight = len(words & query) / math.sqrt(1 + len(words))
+        if re.search(r"method|experiment|result|approach|方法|实验|结果", section, re.I):
+            weight += 1
+        candidates.append((weight, section, text))
+    candidates.sort(key=lambda row: -row[0])
+    passages = []
+    seen = set()
+    for _, section, text in candidates:
+        if section in seen:
+            continue
+        passages.append(f"[{section}] {text[:330]}")
+        seen.add(section)
+        if len(passages) == 3:
+            break
+    return " ".join(passages)
+
+
+def prepare_candidates(lib, paper, refs, downloader, dest, progress, interests=DIRECTIONS[:3]):
+    known = {p.external_id: p for p in lib.papers.values() if p.external_id and p.has_fulltext}
+    bodies = {}
+    eligible, excluded = [], []
+    unique = {}
+    for ref in sorted(refs, key=lambda r: (not bool(r.items), r.index)):
+        if ref.external_id.startswith("ref:") and not ref.alternatives:
+            if ref.arxiv_id:
+                ref = replace(ref, external_id="arxiv:" + ref.arxiv_id)
+            elif ref.doi:
+                ref = replace(ref, external_id="doi:" + ref.doi)
+        if not ref.external_id or ref.external_id.startswith("ref:") or ref.alternatives:
+            excluded.append(replace(ref, reason=ref.reason or "未可靠匹配，待核对"))
+        elif ref.external_id in unique or ref.external_id == paper.external_id:
+            excluded.append(replace(ref, reason="重复题录或主论文"))
+        else:
+            unique[ref.external_id] = ref
+
+    def fetch(ref):
+        check_stop()
+        if prior := known.get(ref.external_id):
+            return None, prior.paragraphs, [], "本地正文"
+        return downloader.fetch_readable_fulltext(
+            record(ref), dest, meta=ref.meta, overview_fallback=ref.overview
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {submit(pool, fetch, r): r for r in unique.values()}
+        for n, future in enumerate(as_completed(futures), 1):
+            check_stop()
+            ref = futures[future]
+            try:
+                result = future.result()
+                path, rows, _, src = result
+                preview = body_preview(rows, ref)
+                if not preview:
+                    raise DownloadError("仅摘要或未取得正文")
+            except Cancelled:
+                raise
+            except Exception as exc:
+                excluded.append(
+                    replace(ref, reason=reason(exc), can_read_online=False, can_download_pdf=False)
+                )
+            else:
+                bodies[ref.external_id] = result
+                ref = replace(
+                    ref,
+                    overview=preview,
+                    can_read_online=True,
+                    can_download_pdf=bool(path),
+                    reason="已获取正文 · " + src,
+                )
+                issue = review_reason(Paper("", ref.title, ref.author, ref.year, rows), paper, ref.items)
+                if issue or not ref.items:
+                    excluded.append(replace(ref, reason=issue or "有正文，主文未定位引用"))
+                else:
+                    eligible.append(score(ref, paper.title, interests))
+            progress(f"全文核验 {n}/{len(unique)} · 可读 {len(bodies)} · {ref.title[:48]}")
+    eligible.sort(key=lambda r: r.index)
+    excluded.sort(key=lambda r: r.index)
+    progress(f"提取 N={len(refs)} · 可读 K={len(bodies)} · 引文已定位 {len(eligible)}")
+    return eligible, excluded, bodies
+
+
 def run_references(lib, provider, downloader, job, key, progress, review):
     state = job.data
     opts = Options(**state["options"])
@@ -108,7 +200,10 @@ def run_references(lib, provider, downloader, job, key, progress, review):
     state["active"] = True
     job.save()
     paper = lib.papers[seed]
+    bodies = {}
     if "parsed" not in state:
+        lib.refresh_pdf_content(seed)
+        paper = lib.papers[seed]
         progress("正在读取论文正文和参考文献…")
         if not paper.references and downloader and not paper.has_fulltext:
             try:
@@ -120,7 +215,9 @@ def run_references(lib, provider, downloader, job, key, progress, review):
             except DownloadError as exc:
                 progress(str(exc))
         check_stop()
-        parsed = parse_paper_references(paper.references, paper.paragraphs, deepseek_key=key)
+        parsed = parse_paper_references(
+            paper.references, paper.paragraphs, deepseek_key=key, progress=progress
+        )
         if not parsed and provider:
             progress("未解析出文末条目，查询在线参考文献…")
             online = lookup(provider, "references", paper.record(), limit=100)
@@ -180,12 +277,7 @@ def run_references(lib, provider, downloader, job, key, progress, review):
                     else ("未匹配" if ref.external_id.startswith("ref:") else "已匹配")
                 )
                 progress(f"匹配题录 {len(matched)}/{len(parsed)} · {label} · {ref.title[:48]}")
-        refs = [
-            score(
-                unpack(matched[str(r.index)]) if not state.get("online") else r, paper.title, opts.interests
-            )
-            for r in parsed
-        ]
+        refs = [unpack(matched[str(r.index)]) if not state.get("online") else r for r in parsed]
         if key and not state.get("online") and not state.get("retried"):
             recovered, _ = retry_unresolved(
                 [r for r in refs if not r.alternatives], acad, key, progress=progress
@@ -195,6 +287,15 @@ def run_references(lib, provider, downloader, job, key, progress, review):
             matched.update({str(i): asdict(r) for i, r in repaired.items()})
             state["retried"] = True
             job.save()
+        excluded = []
+        if opts.mode == "智能精选" and opts.download and downloader and not state.get("online"):
+            refs, excluded, bodies = prepare_candidates(
+                lib, paper, refs, downloader, dest, progress, opts.interests
+            )
+            state["readable"] = len(bodies)
+            paper.search_log = [f"提取 N={len(parsed)} · 可读 K={len(bodies)} · 引文已定位 {len(refs)}"]
+        else:
+            refs = [score(r, paper.title, opts.interests) for r in refs]
         progress("正在评估引用位置、语境与方法相关性…")
         check_stop()
         top, rest = select_significant_references(
@@ -204,6 +305,7 @@ def run_references(lib, provider, downloader, job, key, progress, review):
             top_k=opts.count,
             deepseek_key=key if opts.mode == "智能精选" else "",
             interests=opts.interests,
+            progress=progress,
         )
         ranked = top + sorted(rest, key=lambda r: -r.heuristic_score)
         if opts.prefer_pdf:
@@ -212,10 +314,15 @@ def run_references(lib, provider, downloader, job, key, progress, review):
         if opts.mode == "全部加入":
             chosen = {r.index for r in ranked}
         check_stop()
+        ranked.extend(excluded)
         if opts.confirm or opts.mode == "手动选择" or state["warning"] or any(r.alternatives for r in ranked):
             chosen, ranked = review(ranked, chosen, state["warning"], paper)
         check_stop()
         if not chosen:
+            if not refs and excluded:
+                lib.apply_extracted_references(seed, [], [r.to_pool_dict() for r in ranked])
+                job.finish()
+                return paper.search_log[0] + " · 暂无可自动上图条目，已存引用库"
             job.finish()
             return "未添加参考文献。"
         selected = [r for r in ranked if r.index in chosen]
@@ -240,6 +347,8 @@ def run_references(lib, provider, downloader, job, key, progress, review):
         check_stop()
         if p.has_fulltext:
             return None, None
+        if p.external_id in bodies:
+            return p.record(), bodies[p.external_id]
         rec = p.record()
         if ref.alternatives and p.external_id.startswith("ref:"):
             raise SearchError("匹配有歧义，请右键重新匹配")
@@ -312,6 +421,7 @@ def run_references(lib, provider, downloader, job, key, progress, review):
         else len(parsed)
     )
     return (
-        f"提取 {len(parsed)} 篇 · 初次匹配 {matched_n} · 未匹配 {len(parsed) - matched_n} · 上图 {len(papers)} · PDF {sum(bool(p.path) for p in papers)} · "
+        (f"可读 K={state['readable']} · " if "readable" in state else "")
+        + f"提取 {len(parsed)} 篇 · 初次匹配 {matched_n} · 未匹配 {len(parsed) - matched_n} · 上图 {len(papers)} · PDF {sum(bool(p.path) for p in papers)} · "
         f"在线正文 {sum(p.has_fulltext and not p.path for p in papers)} · 仅摘要 {sum(bool(p.paragraphs) and not p.has_fulltext for p in papers)} · 待重试 {len(state['errors'])}"
     )

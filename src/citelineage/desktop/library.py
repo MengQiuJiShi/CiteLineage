@@ -126,7 +126,10 @@ def _paper_from_pdf(path: Path, digest: str) -> Paper:
         meta = doc.metadata or {}
         front = doc[0].get_text()
         # Prefer the exact case and punctuation of the typeset title.
-        lines = [line.strip() for line in front.splitlines() if line.strip()]
+        title_page = front
+        if len(doc) > 1 and "personal use of this material is permitted" in " ".join(front.lower().split()):
+            title_page = doc[1].get_text()
+        lines = [line.strip() for line in title_page.splitlines() if line.strip()]
         title = ""
         for i in range(min(len(lines), 40)):
             for size in range(1, min(6, len(lines) - i + 1)):

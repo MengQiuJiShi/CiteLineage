@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ..client import account_failure
 from ..tasks import Cancelled, check_stop, stop_event
 
 
@@ -43,6 +44,7 @@ class Task(QThread):
 
     def run(self):
         token = stop_event.set(self.cancel)
+        account_token = account_failure.set([])
         try:
             check_stop()
             self.result = self.work(self.progress.emit)
@@ -52,6 +54,7 @@ class Task(QThread):
             self.error = str(error) or type(error).__name__
         finally:
             self.work = None
+            account_failure.reset(account_token)
             stop_event.reset(token)
 
 

@@ -2,7 +2,6 @@
 
 import sqlite3
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..academic import AcademicProvider
+from ..client import AccountError, account_failure
 from ..config import load_env_values, resolve_env_path, save_env_file
 from ..downloader import DownloadError, PaperDownloader
 from ..provider import create_provider
@@ -32,20 +32,19 @@ from ..ref_extractor import (
     DEFAULT_TOP_K,
     ParsedReference,
     parse_paper_references,
-    resolve_references_batch,
     resolve_single_reference,
     retry_unresolved,
     select_significant_references,
     skim_and_filter_accessible_references,
 )
-from ..reference_pipeline import Options, run_references
+from ..reference_pipeline import Options, prepare_candidates, record, run_references
 from ..search import Mode, SearchProvider, lookup
-from ..tasks import Cancelled, Journal, check_stop, submit
+from ..tasks import Cancelled, Journal, check_stop
 from .analysis import analyze, summarize
 from .discovery import choose_records
 from .graph import CitationMap, MapPreset, authors
 from .inspector import Inspector
-from .library import Library, Paper, review_reason
+from .library import Library
 from .lineage_view import LineageDialog
 from .new_map import NewMapChoice, choose_new_map
 from .reading import ReadingDialog
@@ -1341,22 +1340,11 @@ class Window(QMainWindow):
                 recovered_ids = {r.index for _, r in recovered}
                 inaccessible_refs = [r for r in inaccessible_refs if r.index not in recovered_ids]
                 accessible_pairs.extend(recovered)
-            if accessible_pairs:
-                record_by_idx = {ref.index: rec for rec, ref in accessible_pairs}
-                candidate_pool = [ref for _, ref in accessible_pairs]
-                accessible_k = len(candidate_pool)
-            else:
-                fallback_resolved = (
-                    resolve_references_batch(all_parsed, None) if self.downloader is None else []
-                )
-                record_by_idx = {ref.index: rec for rec, ref in fallback_resolved}
-                candidate_pool = [ref for _, ref in fallback_resolved]
-                accessible_k = 0
-
-            progress(
-                f"步骤 ③：提取 {total_n} 篇 → 可尝试获取 {accessible_k} 篇，"
-                f"正在结合引用位置与通览内容精选前 {min(top_k, len(candidate_pool))} 篇…"
+            candidates = [r for _, r in accessible_pairs] + inaccessible_refs
+            candidate_pool, excluded, bodies = prepare_candidates(
+                incoming, paper, candidates, self.downloader, dest_dir, trace
             )
+            accessible_k = len(bodies)
             ranked_top, ranked_rest = select_significant_references(
                 paper.title,
                 paper.paragraphs,
@@ -1365,84 +1353,13 @@ class Window(QMainWindow):
                 deepseek_key=deepseek_key,
                 progress=trace,
             )
-
-            final_selected: list[tuple[object, ParsedReference, Path | None, list[dict]]] = []
-            demoted_refs: list[ParsedReference] = []
-
-            if not accessible_pairs and self.downloader is not None:
-                cached_all = inaccessible_refs
-            elif self.downloader is not None:
-                known_fulltext = {
-                    p.external_id for p in incoming.papers.values() if p.external_id and p.has_fulltext
-                }
-                ordered_queue = []
-                seen_ids = set()
-                for candidate in [*ranked_top, *ranked_rest]:
-                    record = record_by_idx[candidate.index]
-                    external_id = record.external_id
-                    source = Paper("", record.title, record.author, record.year, [])
-                    issue = review_reason(source, paper, candidate.items)
-                    if external_id in seen_ids or issue or not candidate.items:
-                        reason = issue or (
-                            "相同文献已在队列" if external_id in seen_ids else "尚未在正文定位"
-                        )
-                        demoted_refs.append(replace(candidate, reason=reason))
-                        continue
-                    seen_ids.add(external_id)
-                    ordered_queue.append(candidate)
-                cursor = 0
-                while len(final_selected) < top_k and cursor < len(ordered_queue):
-                    need = top_k - len(final_selected)
-                    batch_refs = ordered_queue[cursor : cursor + need]
-                    cursor += len(batch_refs)
-                    progress(
-                        f"步骤 ③：正在下载/拉取核心参考文献全文与在线内容 ({len(final_selected)}/{min(top_k, len(ordered_queue))})…"
-                    )
-
-                    def fetch_one(ref_item: ParsedReference):
-                        rec_item = record_by_idx[ref_item.index]
-                        if rec_item.external_id in known_fulltext:
-                            return rec_item, ref_item, None, [], True
-                        try:
-                            p_path, p_paras, _p_refs, _src = self.downloader.fetch_readable_fulltext(
-                                rec_item,
-                                dest_dir,
-                                meta=ref_item.meta,
-                                overview_fallback=ref_item.overview,
-                            )
-                            if not Paper("", "", "", "", p_paras).has_fulltext:
-                                return (
-                                    rec_item,
-                                    replace(ref_item, reason="仅取得摘要，暂不进入正文分析"),
-                                    None,
-                                    [],
-                                    False,
-                                )
-                            return rec_item, ref_item, p_path, p_paras, True
-                        except DownloadError as error:
-                            return rec_item, replace(ref_item, reason=str(error)), None, [], False
-
-                    with ThreadPoolExecutor(max_workers=min(4, len(batch_refs))) as pool:
-                        batch_outcomes = [
-                            f.result() for f in [submit(pool, fetch_one, r) for r in batch_refs]
-                        ]
-
-                    for rec_item, ref_item, p_path, p_paras, ok_flag in batch_outcomes:
-                        if ok_flag and len(final_selected) < top_k:
-                            final_selected.append((rec_item, ref_item, p_path, p_paras))
-                        else:
-                            demoted_refs.append(ref_item)
-                unused_runners = ordered_queue[cursor:]
-                cached_all = [*unused_runners, *demoted_refs, *inaccessible_refs]
-            else:
-                final_selected = [(record_by_idx[r.index], r, None, []) for r in ranked_top]
-                cached_all = ranked_rest
-
+            final_selected = [(record(r), r, *bodies[r.external_id][:2]) for r in ranked_top]
+            cached_all = ranked_rest + excluded
             cached_all.extend(deferred)
             cached_all.sort(key=lambda r: r.index)
             selected_pairs = [(rec, ref.items) for rec, ref, _path, _paras in final_selected]
             cached_pool = [r.to_pool_dict() for r in cached_all]
-            history.append(f"可尝试获取 {accessible_k} 篇，选中 {len(selected_pairs)} 篇")
+            history.append(f"确认可读 {accessible_k} 篇，选中 {len(selected_pairs)} 篇")
             incoming.papers[cur_seed] = replace(incoming.papers[cur_seed], search_log=history)
             added = incoming.apply_extracted_references(
                 cur_seed, selected_pairs, cached_pool, replace_previous=False
@@ -1502,7 +1419,7 @@ class Window(QMainWindow):
                 )
             else:
                 self.notify(
-                    f"提取 {total_count} 篇，精选 {len(added_ids)} 篇上图，其中 {sum(incoming.papers[k].has_fulltext for k in added_ids)} 篇有正文。引用库另存 {cached_count} 篇。"
+                    f"提取 {total_count} 篇，可读 {accessible_k} 篇，精选 {len(added_ids)} 篇上图，其中 {sum(incoming.papers[k].has_fulltext for k in added_ids)} 篇有正文。引用库另存 {cached_count} 篇。"
                 )
 
         self.start_task("正在解析论文末尾 References 并筛选核心引用…", work, complete, discard_on_cancel=True)
@@ -1866,6 +1783,7 @@ class Window(QMainWindow):
             for e in self.library.edges
             if e.target == target_id
             and e.located
+            and (job or not self._current_map() or e.source in self._current_map()["papers"])
             and e.source in self.library.papers
             and self.library.papers[e.source].has_fulltext
         ]
@@ -1930,6 +1848,9 @@ class Window(QMainWindow):
                     check_stop()
                 except Cancelled:
                     raise
+                except AccountError as exc:
+                    job.record(edge.source, str(exc))
+                    return f"{exc}批量分析已暂停，已保存 {len(job.data['done'])} 篇。请在任务中继续。"
                 except Exception as exc:
                     error = str(exc) if isinstance(exc, ValueError | RuntimeError) else type(exc).__name__
                     job.record(edge.source, error)
@@ -1942,6 +1863,9 @@ class Window(QMainWindow):
                 except Exception:
                     incoming.edges[idx] = edge
                     raise
+                if failed := account_failure.get():
+                    job.record(edge.source, failed[0])
+                    return f"{failed[0]}逐处证据已保存，综合未完成。请在任务中继续。"
                 job.record(edge.source)
                 progress(f"分析 {i}/{len(edges_to_run)} · 已保存 {source.title[:42]}")
             job.finish()

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import threading
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
@@ -35,6 +36,22 @@ from .tasks import check_stop
 
 MAX_PDF_BYTES = 80 * 1024 * 1024
 _MUPDF_LOCK = threading.RLock()
+
+
+def _title_key(text):
+    # Some providers strip accents, while the publisher PDF retains them.
+    return matching_key(
+        "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    )
+
+
+def _isca_pdf(doi, author):
+    match = re.fullmatch(r"10\.21437/interspeech\.(20\d\d)-\d+", doi, re.I)
+    names = _title_key(author).split()
+    if not match or not names or not re.fullmatch("[a-z]{2,40}", names[0]):
+        return ""
+    year = match[1]
+    return f"https://www.isca-archive.org/interspeech_{year}/{names[0]}{year[2:]}_interspeech.pdf"
 
 
 def _acl_pdf(doi):
@@ -86,7 +103,7 @@ class _Article(HTMLParser):
             self.rows.append(dict(id=f"B:html:{len(self.rows) + 1}", section=self.section, text=text))
 
     def verified(self, title):
-        if not title or matching_key(self.title) != matching_key(title):
+        if not title or _title_key(self.title) != _title_key(title):
             return []
         if len(self.rows) < 8 or len({p["section"] for p in self.rows}) < 2:
             return []
@@ -137,11 +154,11 @@ def _matches_front(front: str, record: Record) -> bool:
         expected = extract_arxiv_id(record.external_id)
         if embedded and expected and embedded[1] != expected:
             return False
-        title = matching_key(record.title)
+        title = _title_key(record.title)
         heading = re.split(r"(?im)^\s*(?:abstract|introduction|references|摘要)\b", front[:850], maxsplit=1)[
             0
         ]
-        lead = matching_key(clean_text(heading))
+        lead = _title_key(clean_text(heading))
         if not title or not lead:
             return False
         if f" {title} " in f" {lead} ":
@@ -381,7 +398,12 @@ class PaperDownloader:
                 url = f"https://arxiv.org/pdf/{aid}{suffix}"
                 seen.add(url)
                 yield "arXiv", url, {"Accept": "application/pdf"}
-        acl = _acl_pdf((meta.doi if meta else "") or extract_doi(seed.external_id))
+        doi = (meta.doi if meta else "") or extract_doi(seed.external_id)
+        isca = _isca_pdf(doi, seed.author)
+        if isca:
+            seen.add(isca)
+            yield "ISCA Archive", isca, {"Accept": "application/pdf"}
+        acl = _acl_pdf(doi)
         if acl:
             seen.add(acl)
             yield "ACL Anthology", acl, {"Accept": "application/pdf"}
@@ -494,7 +516,7 @@ class PaperDownloader:
         if meta and meta.pdf_urls:
             return True
         doi = (meta.doi if meta else "") or extract_doi(seed.external_id)
-        if _acl_pdf(doi):
+        if _acl_pdf(doi) or _isca_pdf(doi, seed.author):
             return True
         if doi.startswith("10.1016/") and self.config.elsevier_api_key:
             return True

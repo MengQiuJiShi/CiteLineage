@@ -1,6 +1,7 @@
 """桌面、PDF 和 XML 入口共用的 DeepSeek JSON 客户端。"""
 
 import json
+from contextvars import ContextVar
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -12,6 +13,13 @@ DEFAULT_MODEL = "deepseek-flash"
 def encode(data):
     # 保持全文序列化顺序一致，通读和逐处问答才可以复用相同的提示前缀。
     return json.dumps(data, ensure_ascii=False, sort_keys=True)
+
+
+class AccountError(RuntimeError):
+    """Credentials or balance require user action before another model request."""
+
+
+account_failure: ContextVar[list[str] | None] = ContextVar("account_failure", default=None)
 
 
 class InvalidReply(RuntimeError):
@@ -37,6 +45,9 @@ class ChatClient:
 
     def __call__(self, messages):
         check_stop()
+        failed = account_failure.get()
+        if failed:
+            raise AccountError(failed[0])
         body = {
             "model": self.model,
             "messages": messages,
@@ -59,11 +70,16 @@ class ChatClient:
                 raise RuntimeError("模型回答未完成，请缩小输入范围后重试。")
             reply = json.loads(choice["message"]["content"])
         except HTTPError as error:
+            error.close()
             messages = {
                 401: "请核对 DeepSeek API Key。",
                 402: "DeepSeek 账户余额不足。",
                 429: "DeepSeek 请求过于频繁，请稍后重试。",
             }
+            if error.code in (401, 402):
+                if failed is not None:
+                    failed.append(messages[error.code])
+                raise AccountError(messages[error.code]) from None
             raise RuntimeError(
                 messages.get(error.code, f"DeepSeek 请求失败（HTTP {error.code}）。")
             ) from None

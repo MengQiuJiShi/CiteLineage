@@ -1,6 +1,7 @@
 """Native side-by-side paper reader. Render PDF pages and searchable text separately."""
 
 import re
+import unicodedata
 from pathlib import Path
 
 import pymupdf
@@ -121,9 +122,52 @@ def pdf_highlights(page, quote):
     def normalize(text):
         return "".join(text.split()).casefold()
 
-    if not matches or normalize("".join(page.get_textbox(rect) for rect in matches)) != normalize(needle):
+    if matches and normalize("".join(page.get_textbox(rect) for rect in matches)) == normalize(needle):
+        return matches
+
+    # PDF glyphs may include ligatures and soft line-break hyphens. Avoid
+    # expanding a narrow selection into an adjacent column via get_textbox.
+    def compact(text):
+        return normalize(unicodedata.normalize("NFKC", text)).replace("\u00ad", "")
+
+    target = compact(needle)
+    if len(target) < 8:
         return []
-    return matches
+    chars = []
+    positions = []
+    raw = page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+    for block in raw["blocks"]:
+        for line in block.get("lines", []):
+            for span in line["spans"]:
+                for char in span["chars"]:
+                    for token in compact(char["c"]):
+                        chars.append(token)
+                        positions.append((id(line), char["bbox"]))
+    for join in (False, True):
+        keep = [
+            i
+            for i, c in enumerate(chars)
+            if not (
+                join
+                and c in "-‐"
+                and 0 < i < len(chars) - 1
+                and chars[i - 1].isalpha()
+                and chars[i + 1].isalpha()
+                and positions[i][0] != positions[i + 1][0]
+            )
+        ]
+        stream = "".join(chars[i] for i in keep)
+        start = stream.find(target)
+        if start < 0:
+            continue
+        if stream.find(target, start + 1) >= 0:
+            return []
+        rects = {}
+        for i in keep[start : start + len(target)]:
+            key, bbox = positions[i]
+            rects[key] = rects.get(key, pymupdf.Rect()) | pymupdf.Rect(bbox)
+        return list(rects.values())
+    return []
 
 
 class _PageView(QScrollArea):
