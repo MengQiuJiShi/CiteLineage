@@ -4,6 +4,8 @@ import json
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from .tasks import check_stop
+
 DEFAULT_MODEL = "deepseek-flash"
 
 
@@ -30,6 +32,7 @@ class ChatClient:
             raise ValueError("请输入有效的 DeepSeek API Key。")
 
     def __call__(self, messages):
+        check_stop()
         body = {
             "model": self.model,
             "messages": messages,

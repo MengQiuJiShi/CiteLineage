@@ -35,6 +35,21 @@ CREATE VIEW claims AS SELECT c.source,c.target,c.pos AS citation_index,j.key AS 
 """
 
 
+V2 = """
+CREATE TABLE edge_syntheses(source TEXT, target TEXT, evidence_hash TEXT NOT NULL,
+    findings TEXT NOT NULL, note TEXT NOT NULL, PRIMARY KEY(source,target),
+    FOREIGN KEY(source,target) REFERENCES edges ON DELETE CASCADE);
+CREATE TABLE dismissed_edges(source TEXT REFERENCES papers ON DELETE CASCADE,
+    target TEXT REFERENCES papers ON DELETE CASCADE, pos INTEGER, PRIMARY KEY(source,target));
+CREATE TABLE analysis_history(source TEXT, target TEXT, saved_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    cards TEXT NOT NULL, findings TEXT, note TEXT,
+    FOREIGN KEY(source,target) REFERENCES edges ON DELETE CASCADE);
+CREATE TABLE analysis_jobs(kind TEXT, seed TEXT, payload TEXT NOT NULL, PRIMARY KEY(kind,seed));
+CREATE TABLE job_items(kind TEXT,seed TEXT,stage TEXT,item TEXT,payload TEXT NOT NULL,
+    PRIMARY KEY(kind,seed,stage,item), FOREIGN KEY(kind,seed) REFERENCES analysis_jobs ON DELETE CASCADE);
+"""
+
+
 def encode(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -54,10 +69,13 @@ def _read(db):
             digest=digest,
             external_id=ext,
             search_log=json.loads(log),
+            ignored_sources=[],
             paragraphs=[],
             references=[],
             reference_pool=[],
         )
+    for a, b in db.execute("SELECT source,target FROM dismissed_edges ORDER BY target,pos"):
+        papers[b]["ignored_sources"].append(a)
     for key, pid, section, body, extra in db.execute(
         "SELECT paper,pid,section,body,extra FROM paragraphs ORDER BY paper,pos"
     ):
@@ -67,11 +85,15 @@ def _read(db):
     for key, raw in db.execute("SELECT paper,entry FROM reference_pool ORDER BY paper,pos"):
         papers[key]["reference_pool"].append(json.loads(raw))
     edges = {
-        (a, b): dict(source=a, target=b, items=[])
+        (a, b): dict(source=a, target=b, items=[], synthesis=[], synthesis_note="")
         for a, b in db.execute("SELECT source,target FROM edges ORDER BY pos")
     }
     for a, b, card in db.execute("SELECT source,target,card FROM evidence_cards ORDER BY source,target,pos"):
         edges[a, b]["items"].append(json.loads(card))
+    for a, b, digest, rows, note in db.execute("SELECT * FROM edge_syntheses"):
+        edge = edges[a, b]
+        if digest == sha256(encode(edge["items"]).encode()).hexdigest():
+            edge.update(synthesis=json.loads(rows), synthesis_note=note)
     return list(papers.values()), list(edges.values())
 
 
@@ -91,7 +113,10 @@ def _write(db, papers, edges):
             db.execute("UPDATE papers SET pos=? WHERE id=? AND pos<>?", (idx, k, idx))
             continue
         db.execute(
-            "INSERT OR REPLACE INTO papers VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO papers VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET pos=excluded.pos,title=excluded.title,author=excluded.author,"
+            "year=excluded.year,path=excluded.path,digest=excluded.digest,external_id=excluded.external_id,"
+            "search_log=excluded.search_log,content_hash=excluded.content_hash",
             (
                 k,
                 idx,
@@ -105,6 +130,8 @@ def _write(db, papers, edges):
                 fingerprint,
             ),
         )
+        for table in ("paragraphs", "bibliography", "reference_pool"):
+            db.execute(f"DELETE FROM {table} WHERE paper=?", (k,))
         db.executemany(
             "INSERT INTO paragraphs VALUES(?,?,?,?,?,?)",
             (
@@ -126,21 +153,59 @@ def _write(db, papers, edges):
             "INSERT INTO reference_pool VALUES(?,?,?)",
             ((k, i, encode(v)) for i, v in enumerate(p.reference_pool)),
         )
+    db.execute("DELETE FROM dismissed_edges")
+    db.executemany(
+        "INSERT INTO dismissed_edges VALUES(?,?,?)",
+        ((a, k, i) for k, p in papers.items() for i, a in enumerate(p.ignored_sources)),
+    )
     old = {(a, b): h for a, b, h in db.execute("SELECT source,target,card_hash FROM edges")}
     for pos, e in enumerate(edges):
         key = (e.source, e.target)
         digest = sha256(encode(e.items).encode()).hexdigest()
-        if old.get(key) == digest:
-            db.execute(
-                "UPDATE edges SET pos=?,review_reason=? WHERE source=? AND target=? AND (pos<>? OR review_reason<>?)",
-                (pos, e.review_reason, *key, pos, e.review_reason),
-            )
-            continue
-        db.execute("INSERT OR REPLACE INTO edges VALUES(?,?,?,?,?)", (*key, pos, e.review_reason, digest))
+        _write_edge(db, e, pos, digest, old.get(key))
+
+
+def _write_edge(db, e, pos, digest, previous):
+    key = e.source, e.target
+    if previous != digest:
+        if previous:
+            cards = [
+                json.loads(raw)
+                for (raw,) in db.execute(
+                    "SELECT card FROM evidence_cards WHERE source=? AND target=? ORDER BY pos", key
+                )
+            ]
+            if any(c.get("claims") or c.get("reason") for c in cards):
+                prior = db.execute(
+                    "SELECT findings,note FROM edge_syntheses WHERE source=? AND target=?", key
+                ).fetchone()
+                db.execute(
+                    "INSERT INTO analysis_history(source,target,cards,findings,note) VALUES(?,?,?,?,?)",
+                    (*key, encode(cards), *(prior or (None, None))),
+                )
+        db.execute(
+            "INSERT INTO edges VALUES(?,?,?,?,?) ON CONFLICT(source,target) DO UPDATE SET "
+            "pos=excluded.pos,review_reason=excluded.review_reason,card_hash=excluded.card_hash",
+            (*key, pos, e.review_reason, digest),
+        )
+        db.execute("DELETE FROM evidence_cards WHERE source=? AND target=?", key)
         db.executemany(
             "INSERT INTO evidence_cards VALUES(?,?,?,?)",
             ((*key, i, encode(item)) for i, item in enumerate(e.items)),
         )
+    else:
+        db.execute(
+            "UPDATE edges SET pos=?,review_reason=? WHERE source=? AND target=? AND (pos<>? OR review_reason<>?)",
+            (pos, e.review_reason, *key, pos, e.review_reason),
+        )
+    if e.synthesis or e.synthesis_note:
+        db.execute(
+            "INSERT INTO edge_syntheses VALUES(?,?,?,?,?) ON CONFLICT(source,target) DO UPDATE SET "
+            "evidence_hash=excluded.evidence_hash,findings=excluded.findings,note=excluded.note",
+            (*key, digest, encode(e.synthesis), e.synthesis_note),
+        )
+    else:
+        db.execute("DELETE FROM edge_syntheses WHERE source=? AND target=?", key)
 
 
 class Workspace:
@@ -166,7 +231,29 @@ class Workspace:
                         db.execute(sql)
                 db.execute("PRAGMA user_version=1")
                 db.execute("INSERT INTO workspace VALUES(1,0,'')")
-            elif version != 1:
+                version = 1
+            if version == 1:
+                for sql in V2.split(";"):
+                    if sql.strip():
+                        db.execute(sql)
+                from ..tasks import legacy_jobs
+
+                for data in legacy_jobs(self.folder):
+                    matched = data.pop("matched", {})
+                    if "parsed" in data:
+                        data["matched"] = {}
+                    db.execute(
+                        "INSERT INTO analysis_jobs VALUES(?,?,?)", (data["kind"], data["seed"], encode(data))
+                    )
+                    db.executemany(
+                        "INSERT INTO job_items VALUES(?,?,?,?,?)",
+                        (
+                            (data["kind"], data["seed"], "matched", str(k), encode(v))
+                            for k, v in matched.items()
+                        ),
+                    )
+                db.execute("PRAGMA user_version=2")
+            elif version != 2:
                 raise ValueError("数据库版本不受支持，请检查 library.sqlite3。")
             yield db
 
@@ -177,7 +264,7 @@ class Workspace:
                 raise ValueError("发现另一个版本写入的 library.json。为避免覆盖，请先核对两份文献库。")
             return revision, _read(db)
 
-    def save(self, papers, edges, revision, *, legacy_hash=""):
+    def save(self, papers, edges, revision, *, legacy_hash="", checkpoint=None):
         with self.connect(write=True, initialize=revision == 0) as db:
             current, old_hash = db.execute("SELECT revision,legacy_hash FROM workspace").fetchone()
             if revision and self.legacy.exists() and sha256(self.legacy.read_bytes()).hexdigest() != old_hash:
@@ -187,6 +274,8 @@ class Workspace:
             if not revision and self.legacy.exists() and not legacy_hash:
                 raise ValueError("旧库未迁移，请先加载文献库。")
             _write(db, papers, edges)
+            if checkpoint:
+                checkpoint.save(db)
             if not revision:
                 if legacy_hash and sha256(self.legacy.read_bytes()).hexdigest() != legacy_hash:
                     raise ValueError("迁移过程中旧库发生变化，已取消。")
@@ -204,9 +293,34 @@ class Workspace:
                     restored = _read(db)
                     if restored != (
                         [vars(p) for p in papers.values()],
-                        [dict(source=e.source, target=e.target, items=e.items) for e in edges],
+                        [
+                            dict(
+                                source=e.source,
+                                target=e.target,
+                                items=e.items,
+                                synthesis=e.synthesis,
+                                synthesis_note=e.synthesis_note,
+                            )
+                            for e in edges
+                        ],
                     ):
                         raise ValueError("旧库与 SQLite 回读结果不一致，已回滚。")
+            db.execute("UPDATE workspace SET revision=revision+1")
+        return revision + 1
+
+    def save_analysis(self, edge, revision, job):
+        """Publish one completed edge and its restart checkpoint atomically."""
+        with self.connect(write=True) as db:
+            current, legacy = db.execute("SELECT revision,legacy_hash FROM workspace").fetchone()
+            if revision != current or (
+                self.legacy.exists() and sha256(self.legacy.read_bytes()).hexdigest() != legacy
+            ):
+                raise ValueError("文献库已更新，请重新载入后再保存。")
+            pos, previous = db.execute(
+                "SELECT pos,card_hash FROM edges WHERE source=? AND target=?", (edge.source, edge.target)
+            ).fetchone()
+            _write_edge(db, edge, pos, sha256(encode(edge.items).encode()).hexdigest(), previous)
+            job.record(edge.source, db=db)
             db.execute("UPDATE workspace SET revision=revision+1")
         return revision + 1
 
@@ -241,7 +355,29 @@ class Workspace:
             ):
                 found.setdefault(a, statement[:120])
                 found.setdefault(b, statement[:120])
+            for a, b, summary in db.execute(
+                """SELECT s.source,s.target,json_extract(j.value,'$.text')
+                       FROM edge_syntheses s JOIN edges e USING(source,target),json_each(s.findings) j
+                       WHERE e.review_reason='' AND e.card_hash=s.evidence_hash
+                         AND instr(lower(json_extract(j.value,'$.text')),?)>0""",
+                (term,),
+            ):
+                found.setdefault(a, summary[:120])
+                found.setdefault(b, summary[:120])
         return found
+
+    def previous_analyses(self, source, target):
+        if not self.path.is_file():
+            return []
+        with self.connect() as db:
+            return [
+                (date, json.loads(cards), json.loads(rows or "[]"), note or "")
+                for date, cards, rows, note in db.execute(
+                    "SELECT saved_at,cards,findings,note FROM analysis_history "
+                    "WHERE source=? AND target=? ORDER BY rowid DESC",
+                    (source, target),
+                )
+            ]
 
     def preferences(self):
         if not self.path.exists():

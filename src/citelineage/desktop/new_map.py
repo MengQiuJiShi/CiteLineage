@@ -168,7 +168,7 @@ class NewMapDialog(QDialog):
         col.addWidget(self.include_neighbors)
 
         self.lib_fetch_refs = QCheckBox(
-            "创建后读取论文末尾 References，用内置 API 精选前 15 篇上图（其余缓存至引用库）"
+            "创建后读取论文末尾 References，选择或推荐文献上图（其余缓存至引用库）"
         )
         self.lib_fetch_refs.setChecked(False)
         col.addWidget(self.lib_fetch_refs)
@@ -193,7 +193,7 @@ class NewMapDialog(QDialog):
         col.addWidget(self.pdf_label)
 
         self.local_fetch_refs = QCheckBox(
-            "导入后自动解析末尾 References，用内置 API 精选前 15 篇上图（其余缓存至引用库）"
+            "导入后自动解析末尾 References，选择或推荐文献上图（其余缓存至引用库）"
         )
         self.local_fetch_refs.setChecked(True)
         col.addWidget(self.local_fetch_refs)
@@ -232,7 +232,7 @@ class NewMapDialog(QDialog):
         col.addWidget(self.online_list, 1)
 
         self.online_fetch_refs = QCheckBox(
-            "自动下载该论文 PDF 并解析末尾 References，精选前 15 篇上图（其余缓存至引用库）"
+            "自动下载该论文 PDF 并解析末尾 References，选择参考文献上图（其余缓存至引用库）"
         )
         self.online_fetch_refs.setEnabled(self.provider is not None)
         self.online_fetch_refs.setChecked(self.provider is not None)

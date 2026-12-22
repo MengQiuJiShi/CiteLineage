@@ -30,6 +30,7 @@ from .academic import (
 from .config import AccountConfig, load_account_config
 from .fulltext import clean_text, matching_key, read_paper
 from .search import Record, SearchError
+from .tasks import check_stop
 
 MAX_PDF_BYTES = 80 * 1024 * 1024
 _MUPDF_LOCK = threading.RLock()
@@ -344,6 +345,7 @@ class PaperDownloader:
         if progress:
             progress("正在定位 arXiv 与开放获取全文链接…")
         candidates = self._sources(seed, meta)
+        check_stop()
         mismatch = False
         target_dir = Path(dest_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -362,6 +364,7 @@ class PaperDownloader:
             ):
                 return DownloadResult(cached, "本地缓存")
         for source, url, extra_headers in candidates:
+            check_stop()
             if progress:
                 progress(f"正在尝试从 {source} 下载全文 PDF…")
             headers = {"User-Agent": self.config.user_agent()}
