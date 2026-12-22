@@ -214,6 +214,7 @@ class Inspector(QWidget):
         self.edge = edge
         self.source = library.papers[edge.source]
         self.target = library.papers[edge.target]
+        self.history_store = library.db
         if not edge.located:
             self.show_pending()
             return
@@ -320,9 +321,10 @@ class Inspector(QWidget):
             self.add(label(self.item["reason"], color=GRAY, wrap=True), 10)
         available = self.source.has_fulltext and self.target.has_fulltext
         if available and self.item["claims"]:
-            again = button("重新分析这条引用", style="link")
+            again = button("重新分析或仅综合已有证据", style="link")
             again.clicked.connect(self.run)
             self.add(again)
+        self.history_button()
         self.rows.addStretch()
         self.read_btn.setText(
             "  并排查看原文"
@@ -334,6 +336,30 @@ class Inspector(QWidget):
         self.run_btn.setVisible(available and not self.item["claims"])
         self.run_btn.setText("分析引用关系")
         self.run_btn.setEnabled(not self.busy)
+
+    def history_button(self):
+        entries = self.history_store.previous_analyses(self.edge.source, self.edge.target)
+        if not entries:
+            return
+        history = button(f"查看历史分析（{len(entries)}）", style="link")
+        text = ["以下历史记录可能与当前原文不符，不用于技术路线。"]
+        for date, cards, rows, note in entries:
+            text.append(date + " UTC")
+            text.extend(r["text"] for r in rows)
+            if note:
+                text.append(note)
+            for item in cards:
+                for claim in item["claims"]:
+                    text.append(claim["statement"])
+                    text.extend(f"{ev['id']}  {ev['quote']}" for ev in claim.get("evidence", []))
+                if item.get("reason"):
+                    text.append(item["reason"])
+        details = label("\n\n".join(text), 14, color=GRAY, wrap=True)
+        details.hide()
+        history.setCheckable(True)
+        history.toggled.connect(details.setVisible)
+        self.add(history, 6)
+        self.add(details, 10)
 
     def show_pending(self):
         """题录提示的方向尚无原文支持。禁止把空段落交给模型。"""
@@ -368,6 +394,7 @@ class Inspector(QWidget):
         upload = button("导入 PDF", "plus", style="outline", color=GREEN)
         upload.clicked.connect(self.importFile)
         self.add(upload)
+        self.history_button()
         self.rows.addStretch()
         self.run_btn.hide()
         self.read_btn.setText("  并排查看原文")
@@ -474,7 +501,7 @@ class Inspector(QWidget):
             if upstream and (self.discovery_enabled or bool(paper.references)):
                 more = button(
                     "在线查找",
-                    tip="可手动筛选、核对候选和恢复下载。勾选 AI 后可用 DeepSeek 辅助检索。",
+                    tip="配置密钥后，DeepSeek 校准题录、选择检索工具并结合引文和摘要筛选。无密钥时使用本地规则。",
                     style="link",
                 )
                 more.setEnabled(not self.busy)
@@ -502,7 +529,7 @@ class Inspector(QWidget):
             if upstream and self.download_enabled and paper.references:
                 self.add(
                     label(
-                        "自动获取会用已配置的 DeepSeek 筛选，缺全文时递补。自选范围和断点续传请用“在线查找”。",
+                        "自动获取会尝试下载全部匹配项，可选 DeepSeek 筛选。按需下载和断点续传请用在线查找。",
                         13,
                         color=GRAY,
                         wrap=True,
@@ -532,7 +559,7 @@ class Inspector(QWidget):
                 target_count = len(pending_analysis) or len(ready_edges)
                 if ready_edges:
                     btn_label = (
-                        f"  一键通读并深度分析引用 ({len(pending_analysis)} 篇待分析)"
+                        f"  批量分析引用 ({len(pending_analysis)} 篇待分析)"
                         if pending_analysis
                         else f"  重新批量分析全部就绪引用 ({target_count} 篇)"
                     )

@@ -289,16 +289,22 @@ class DesktopWorkflowTests(unittest.TestCase):
             self.lib.edges.append(Edge(pid, "b", [dict(paragraph=p.paragraphs[0], claims=[], reason="")]))
         self.lib.save()
         good = [dict(paragraph=sample().paragraphs[0], claims=[], reason="checked")]
-        with patch(
-            "citelineage.desktop.app.analyze", side_effect=[good, RuntimeError("offline"), good]
-        ) as api:
+        attempts = []
+
+        def simulate(source, *args, **kwargs):
+            attempts.append(source.id)
+            if source.id == "c" and attempts.count("c") == 1:
+                raise RuntimeError("offline")
+            return good
+
+        with patch("citelineage.desktop.app.analyze", side_effect=simulate) as api:
             w.start_batch_analysis("b", api_key="fake-key")
             self.assertTrue(w.worker.wait(5000))
             self.app.processEvents()
             self.lib.load()
             self.assertEqual(self.lib.edges[0].items, good)
             (job,) = w.pending_jobs()
-            self.assertNotIn("fake-key", job.path.read_text())
+            self.assertNotIn("fake-key", json.dumps(job.data))
             w.start_batch_analysis("b", api_key="fake-key", job=job)
             self.assertTrue(w.worker.wait(5000))
             self.app.processEvents()

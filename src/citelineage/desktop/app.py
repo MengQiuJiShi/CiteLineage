@@ -2,6 +2,7 @@
 
 import sqlite3
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
@@ -24,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..academic import AcademicProvider
-from ..client import AccountError, account_failure
+from ..client import account_failure
 from ..config import load_env_values, resolve_env_path, save_env_file
 from ..downloader import DownloadError, PaperDownloader
 from ..provider import create_provider
@@ -39,7 +40,7 @@ from ..ref_extractor import (
 )
 from ..reference_pipeline import Options, prepare_candidates, record, run_references
 from ..search import Mode, SearchProvider, lookup
-from ..tasks import Cancelled, Journal, check_stop
+from ..tasks import Cancelled, Journal, check_stop, submit
 from .analysis import analyze, summarize
 from .discovery import choose_records
 from .graph import CitationMap, MapPreset, authors
@@ -52,6 +53,28 @@ from .reference_picker import ReferencePicker, configure, edit_record
 from .settings import edit_env_settings
 from .style import GRAY, GREEN, INK, STYLE, box, button, font, icon, label, line
 from .task_dialog import Task, TaskDialog
+
+
+def analysis_notice(mode):
+    if mode == "仅综合已有证据":
+        return "向 DeepSeek 发送已核验的论断和摘录，每对最多两次请求，按用量计费。"
+    notice = "向 DeepSeek 发送被引论文正文、引用段落及上下文，必要时回查引用方全文。按用量计费。"
+    if mode == "深度分析":
+        notice += "每批最多补充五个相关段落，每对另有最多两次综合和复核请求。"
+    return notice
+
+
+def analyze_pair(source, target, edge, key, store, progress, mode):
+    if mode == "仅综合已有证据":
+        items = edge.items
+    else:
+        items = analyze(source, target, edge.items, key, store, progress, deep=mode == "深度分析")
+    if mode == "标准分析":
+        return (items, edge.synthesis, edge.synthesis_note) if items == edge.items else (items, [], "")
+    rows, note = summarize(items, key, progress)
+    if not rows and items == edge.items and edge.synthesis:
+        return items, edge.synthesis, note + " 保留上次综合结果。"
+    return items, rows, note
 
 
 def _clean_saved_maps(raw_maps, valid_papers: dict) -> list[dict]:
@@ -377,7 +400,10 @@ class Window(QMainWindow):
             else:
                 self.prefs.pop("global_positions", None)
             self.save_prefs()
-        self.graph.arrange()
+        if self.filter == "演进":
+            self.graph.timeline()
+        else:
+            self.graph.arrange()
 
     def _register_in_active_map(self, paper_ids: list[str], *, reset_positions: bool = True, map_id=None):
         if map_id is None:
@@ -512,11 +538,7 @@ class Window(QMainWindow):
                     paper.title[:64] if choice.name == pdf_path.stem[:64] and paper.title else choice.name
                 )
                 members = [seed_id]
-                for edge in self.library.edges:
-                    if seed_id in (edge.source, edge.target):
-                        for endpoint in (edge.source, edge.target):
-                            if endpoint not in members:
-                                members.append(endpoint)
+                members.extend(self.library.neighbors(seed_id))
                 created = self.create_saved_map(final_name, seed_id, members)
                 self.notify(f"已导入种子论文并创建地图「{created['name']}」。")
                 if choice.fetch_references:
@@ -660,6 +682,9 @@ class Window(QMainWindow):
     def filter_menu(self):
         menu = QMenu(self)
         options = {"all": "当前范围全部", "full": "仅有全文", "analyzed": "仅已分析的引用", "saved": "仅收藏"}
+        options.update(
+            {"演进": "技术演进 · 沿用与改动", "沿用": "沿用", "改动": "改动", "对比": "对比", "背景": "背景"}
+        )
         for key, text in options.items():
             action = menu.addAction(text)
             action.setData(key)
@@ -725,6 +750,7 @@ class Window(QMainWindow):
         self.rebuild()
 
     def rebuild(self):
+        self.graph.route = set()
         papers = self.library.papers.copy()
         edges = self.library.edges
         current = self._current_map()
@@ -742,6 +768,18 @@ class Window(QMainWindow):
             saved_positions = self.prefs.get("global_positions") or None
 
         edges = [e for e in edges if e.source in papers and e.target in papers]
+        if self.filter in ("沿用", "改动", "对比", "背景", "演进"):
+            types = {"沿用", "改动"} if self.filter == "演进" else {self.filter}
+            edges = [
+                e
+                for e in edges
+                if e.located
+                and papers[e.source].has_fulltext
+                and papers[e.target].has_fulltext
+                and any(c["relation"] in types for item in e.items for c in item["claims"])
+            ]
+            keep = {key for e in edges for key in (e.source, e.target)}
+            papers = {k: v for k, v in papers.items() if k in keep}
         if self.filter == "analyzed":
             edges = [e for e in edges if e.located and any(row["claims"] for row in e.items)]
             keep = {key for e in edges for key in (e.source, e.target)}
@@ -762,6 +800,8 @@ class Window(QMainWindow):
         edges = [e for e in edges if e.source in papers and e.target in papers]
         use_saved = saved_positions if (not self.focus and self.filter == "all") else None
         self.graph.populate(papers, edges, self.focus, seed=seed_id, saved_positions=use_saved)
+        if self.filter == "演进":
+            self.graph.timeline()
         self.graph.empty_message = (
             "此范围内暂无论文" if self.library.papers else "导入 PDF、在线检索或点击左上角“新建地图”开始探索"
         )
@@ -926,6 +966,10 @@ class Window(QMainWindow):
         self.graph.update()
 
     def escape(self):
+        if self.graph.route:
+            self.graph.route = set()
+            self.graph.update()
+            return
         if self.search.text():
             self.search.clear()
         elif self.panel.isVisible():
@@ -934,8 +978,17 @@ class Window(QMainWindow):
             self.reset_view()
 
     def open_lineage(self, target, source):
+        if target not in self.graph.papers:
+            self.notify("该论文不在当前地图范围中。")
+            return
         dialog = LineageDialog(self, self.graph.papers, self.graph.edges, target, source)
-        if dialog.exec() and dialog.selected:
+        accepted = dialog.exec()
+        if accepted and dialog.route:
+            self.switch("graph")
+            self.graph.route = dialog.route
+            self.graph.update()
+            self.notify("已突出显示所选技术路线，按 Esc 取消高亮。")
+        if accepted and dialog.selected:
             self.select(dialog.selected)
         dialog.deleteLater()
 
@@ -1077,10 +1130,10 @@ class Window(QMainWindow):
             != QMessageBox.StandardButton.Yes
         ):
             return
-        incoming = self.snapshot()
+        incoming = self.library.stage()
 
         def complete(new):
-            self.library = incoming
+            self.library = incoming.publish()
             self.remap(pid, new)
             self.reset_view()
             self.select((new,))
@@ -1154,7 +1207,7 @@ class Window(QMainWindow):
         if self.worker:
             self.notify("已有任务正在运行，请稍候。")
             return
-        if mode in ("quick", "fulltexts") and seed in self.library.papers:
+        if mode in ("quick", "fulltexts"):
             self.collect_fulltexts(seed, top_k=3 if mode == "quick" else DEFAULT_TOP_K, quick=mode == "quick")
             return
         if mode == "references" and seed in self.library.papers:
@@ -1221,7 +1274,21 @@ class Window(QMainWindow):
                 "DEEPSEEK_API_KEY", ""
             )
         )
-        if not quick and not deepseek_key and self.isVisible():
+        if deepseek_key and self.isVisible():
+            choice = QMessageBox.question(
+                self,
+                "自动获取全文",
+                "是否使用 DeepSeek 校准与筛选？将发送题录、引文和候选正文节选，按用量收费。选择“否”仅使用本地规则和在线检索。",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.No,
+            )
+            if choice == QMessageBox.StandardButton.Cancel:
+                return
+            if choice == QMessageBox.StandardButton.No:
+                deepseek_key = ""
+        elif not quick and self.isVisible():
             typed_key, ok = QInputDialog.getText(
                 self,
                 "智能解析末尾 References",
@@ -1494,9 +1561,6 @@ class Window(QMainWindow):
         finally:
             reply["event"].set()
 
-    def snapshot(self):
-        return self.library.stage(checkpoint=True)
-
     def remap(self, old, new):
         if old == new:
             return
@@ -1505,7 +1569,7 @@ class Window(QMainWindow):
         self._replace_paper_id_in_maps(old, new)
         self.save_prefs()
 
-    def extract_paper_references(self, seed_id, *, top_k=DEFAULT_TOP_K, job=None):
+    def extract_paper_references(self, seed_id, *, top_k=DEFAULT_TOP_K, job=None, quick=False):
         if self.worker or seed_id not in self.library.papers:
             return
         visible = self.isVisible()
@@ -1535,9 +1599,13 @@ class Window(QMainWindow):
                     resuming = True
         if job is None:
             opts = (
-                configure(self, self.prefs.get("reference_options", {}))
-                if visible
-                else Options(count=top_k, confirm=False)
+                Options(mode="快速查找", count=top_k, confirm=False)
+                if quick
+                else (
+                    configure(self, self.prefs.get("reference_options", {}))
+                    if visible
+                    else Options(count=top_k, confirm=False)
+                )
             )
             if opts is None:
                 return
@@ -1560,7 +1628,7 @@ class Window(QMainWindow):
                 if not ok:
                     return
         self.manual_selection = opts.mode == "手动选择"
-        incoming = self.snapshot()
+        incoming = self.library.stage(checkpoint=True)  # Persist resumable work item by item.
 
         def work(progress):
             def review(refs, chosen, warning, paper):
@@ -1583,7 +1651,10 @@ class Window(QMainWindow):
             ids = [mapping.get(k, k) for k in state.get("ids", [])]
             origin = state["map_id"]
             if ids and not (resuming and state.get("registered")):
-                self.register_references(origin, seed, ids)
+                if opts.mode == "快速查找":
+                    self._register_in_active_map([seed, *ids], map_id=origin)
+                else:
+                    self.register_references(origin, seed, ids)
                 state["registered"] = True
                 job.save()
             self.rebuild()
@@ -1667,16 +1738,7 @@ class Window(QMainWindow):
         def complete(outcome):
             merged_id, source = outcome
             self.library = incoming.publish()
-            if paper_id != merged_id:
-                for group in (self.favorites, self.recent):
-                    while paper_id in group:
-                        idx = group.index(paper_id)
-                        if merged_id in group:
-                            group.pop(idx)
-                        else:
-                            group[idx] = merged_id
-                self._replace_paper_id_in_maps(paper_id, merged_id)
-                self.save_prefs()
+            self.remap(paper_id, merged_id)
             next_sel = self.selection
             if next_sel:
                 mapped = tuple(merged_id if k == paper_id else k for k in next_sel)
@@ -1728,6 +1790,20 @@ class Window(QMainWindow):
 
         self.start_task("正在解析论文并匹配引文…", lambda progress: incoming.import_pdfs(paths), complete)
 
+    def analysis_mode(self, can_summarize):
+        modes = ["标准分析", "深度分析"]
+        if can_summarize:
+            modes.append("仅综合已有证据")
+        mode, ok = QInputDialog.getItem(
+            self,
+            "分析方式",
+            "标准分析逐处核验。深度分析额外查找远处段落并综合复核。\n仅综合会复用已有论断，每对最多增加两次请求。",
+            modes,
+            0,
+            False,
+        )
+        return mode if ok else ""
+
     def start_analysis(self, edge):
         if self.worker:
             self.notify("当前任务运行中，请稍后再试。")
@@ -1737,13 +1813,16 @@ class Window(QMainWindow):
         if not edge.located or not source.has_fulltext or not target.has_fulltext:
             self.notify("请先补齐全文并定位引用。")
             return
+        mode = self.analysis_mode(edge.analyzed and any(i["claims"] for i in edge.items))
+        if not mode:
+            return
         saved_key = load_env_values(self.env_path, storage=self.library.storage, prefer_file=True).get(
             "DEEPSEEK_API_KEY", ""
         )
         key, ok = QInputDialog.getText(
             self,
             "分析引用关系",
-            f"A · {source.content_label}（{len(source.paragraphs)} 段）　B · {target.content_label}（{len(target.paragraphs)} 段）\n向 DeepSeek 发送 A 的全部已提取正文和 B 的引文、前后各一段及每批最多 5 段相关正文，必要时补查 B 的全部已提取正文。有核验结果时另发最多两次综合与复核请求，按用量计费。\n输入本次使用的 API Key",
+            f"{mode} · {source.content_label} → {target.content_label}\n{analysis_notice(mode)}\n输入 API Key",
             QLineEdit.EchoMode.Password,
             text=saved_key,
         )
@@ -1751,26 +1830,26 @@ class Window(QMainWindow):
             return
 
         def compute(progress):
-            items = analyze(source, target, edge.items, key, self.library.db, progress)
-            return items, *summarize(items, key, progress)
+            return analyze_pair(source, target, edge, key, self.library.db, progress, mode)
 
         def complete(result):
-            old = edge.items, edge.synthesis, edge.synthesis_note
-            edge.items, edge.synthesis, edge.synthesis_note = result
+            updated = replace(edge, items=result[0], synthesis=result[1], synthesis_note=result[2])
+            idx = self.library.edges.index(edge)
+            self.library.edges[idx] = updated
             try:
                 self.library.save()
             except Exception:
-                edge.items, edge.synthesis, edge.synthesis_note = old
+                self.library.edges[idx] = edge
                 raise
             if self.selection == (edge.source, edge.target):
                 self.select(self.selection, remember=False)
             self.rebuild()
-            self.notify(edge.synthesis_note or "分析已保存，可在技术脉络中查看结论和原文。")
+            self.notify(updated.synthesis_note or "分析已保存，可在技术脉络中查看结论和原文。")
 
         self.start_task("正在准备引用分析…", compute, complete, discard_on_cancel=True)
 
     def start_batch_analysis(self, target_id: str, *, api_key: str = "", job=None):
-        """进入 Part 2：依次通读所有已就绪的核心参考文献生成阅读笔记，并回查主论文完成归因分析与地图更新。"""
+        """进入 Part 2：并行分析已就绪的核心文献，逐篇提交结果和任务进度。"""
         if self.worker or target_id not in self.library.papers:
             self.notify("当前已有任务运行或未找到目标论文。")
             return
@@ -1783,15 +1862,25 @@ class Window(QMainWindow):
             for e in self.library.edges
             if e.target == target_id
             and e.located
-            and (job or not self._current_map() or e.source in self._current_map()["papers"])
             and e.source in self.library.papers
             and self.library.papers[e.source].has_fulltext
         ]
         if not ready_edges:
             self.notify("当前暂无已就绪的可分析引用，请先完成参考文献检索与全文准备。")
             return
-        pending = [e for e in ready_edges if not e.analyzed]
-        edges_to_run = pending or ready_edges
+        mode = (
+            job.data.get("mode", "深度分析")
+            if job
+            else (
+                self.analysis_mode(any(e.analyzed and any(i["claims"] for i in e.items) for e in ready_edges))
+                if self.isVisible() and not api_key
+                else "标准分析"
+            )
+        )
+        if not mode:
+            return
+        if mode == "仅综合已有证据":
+            ready_edges = [e for e in ready_edges if e.analyzed and any(i["claims"] for i in e.items)]
         if job:
             edges_to_run = [
                 e
@@ -1800,12 +1889,19 @@ class Window(QMainWindow):
                 and e.source not in job.data["done"]
                 and (not job.only or job.only == e.source)
             ]
-            if not edges_to_run:
-                self.notify("没有仍可处理的引用，请核对正文和引用位置。")
-                return
         else:
+            pending = [
+                e
+                for e in ready_edges
+                if not e.analyzed
+                or (mode != "标准分析" and not e.synthesis and any(i["claims"] for i in e.items))
+            ]
+            edges_to_run = pending or ready_edges
             job = Journal(self.library.storage, "batch", target_id)
-            job.data["ids"] = [e.source for e in edges_to_run]
+            job.data.update(ids=[e.source for e in edges_to_run], mode=mode)
+        if not edges_to_run:
+            self.notify("没有可处理的引用，请核对正文、引文和分析结果。")
+            return
 
         key = api_key.strip() or load_env_values(
             self.env_path, storage=self.library.storage, prefer_file=True
@@ -1814,8 +1910,7 @@ class Window(QMainWindow):
             typed, ok = QInputDialog.getText(
                 self,
                 "批量通读与引用关系深度分析 (Part 2)",
-                f"将向 DeepSeek 发送 {len(edges_to_run)} 篇被引论文的已提取正文、主论文引文上下文及每批最多 5 段相关正文，必要时补查主论文正文。已跳过仅摘要和题录。每对另发最多两次综合与复核请求，按用量计费。\n"
-                "确认或输入 DeepSeek API Key：",
+                f"{mode} · {len(edges_to_run)} 篇。{analysis_notice(mode)}\n确认或输入 API Key",
                 QLineEdit.EchoMode.Password,
                 text=key,
             )
@@ -1827,47 +1922,64 @@ class Window(QMainWindow):
             self.notify("请先配置 DeepSeek API Key 再启动引用分析。")
             return
 
-        memory_dir = self.library.db
-
-        incoming = self.snapshot()
+        incoming = self.library.stage(checkpoint=True)
 
         def compute(progress):
             job.data["active"] = True
             job.save()
-            for i, edge in enumerate(edges_to_run, 1):
+
+            def process(edge):
                 check_stop()
                 source = incoming.papers[edge.source]
 
-                def report(message, i=i, title=source.title):
+                def report(message):
                     check_stop()
-                    progress(f"分析 {i - 1}/{len(edges_to_run)} · {title[:30]} · {message}")
+                    progress(f"《{source.title[:32]}》 · {message}")
 
-                try:
-                    items = analyze(source, target, edge.items, key, memory_dir, report)
-                    rows, note = summarize(items, key, report)
-                    check_stop()
-                except Cancelled:
-                    raise
-                except AccountError as exc:
-                    job.record(edge.source, str(exc))
-                    return f"{exc}批量分析已暂停，已保存 {len(job.data['done'])} 篇。请在任务中继续。"
-                except Exception as exc:
-                    error = str(exc) if isinstance(exc, ValueError | RuntimeError) else type(exc).__name__
-                    job.record(edge.source, error)
-                    progress(f"{source.title[:44]} · {error}")
-                    continue
-                idx = incoming.edges.index(edge)
-                incoming.edges[idx] = replace(edge, items=items, synthesis=rows, synthesis_note=note)
-                try:
-                    incoming.save()
-                except Exception:
-                    incoming.edges[idx] = edge
-                    raise
-                if failed := account_failure.get():
-                    job.record(edge.source, failed[0])
-                    return f"{failed[0]}逐处证据已保存，综合未完成。请在任务中继续。"
-                job.record(edge.source)
-                progress(f"分析 {i}/{len(edges_to_run)} · 已保存 {source.title[:42]}")
+                failed = account_failure.get()
+                if failed:
+                    raise Cancelled()
+                retry_summary = job.data.get("summary_pending", {}).get(edge.source)
+                use_summary = (
+                    retry_summary
+                    and retry_summary == edge.synthesis_note
+                    and edge.analyzed
+                    and any(row["claims"] for row in edge.items)
+                )
+                return analyze_pair(
+                    source, target, edge, key, incoming.db, report, "仅综合已有证据" if use_summary else mode
+                )
+
+            with ThreadPoolExecutor(max_workers=min(3, len(edges_to_run))) as pool:
+                futures = {submit(pool, process, e): e for e in edges_to_run}
+                for future in as_completed(futures):
+                    edge = futures[future]
+                    try:
+                        items, rows, note = future.result()
+                    except Cancelled:
+                        continue
+                    except Exception as exc:
+                        error = (
+                            str(exc).replace(key, "***")
+                            if isinstance(exc, ValueError | RuntimeError)
+                            else type(exc).__name__
+                        )
+                        job.record(edge.source, error)
+                        progress(f"分析失败 · {error}")
+                        continue
+                    idx = incoming.edges.index(edge)
+                    updated = replace(edge, items=items, synthesis=rows, synthesis_note=note)
+                    updated.validate_summary()
+                    failed = account_failure.get()
+                    pending_summary = failed[0] if failed and note.startswith(failed[0]) else ""
+                    incoming.revision = incoming.db.save_analysis(
+                        updated, incoming.revision, job, pending_summary=pending_summary
+                    )
+                    incoming.edges[idx] = updated
+                    progress(f"分析 {len(job.data['done'])}/{len(job.data['ids'])} · {note or '已保存'}")
+            check_stop()
+            if failed := account_failure.get():
+                return f"{failed[0]}批量任务已暂停，已完成 {len(job.data['done'])} 篇。可从任务面板继续。"
             job.finish()
             return f"已保存 {len(job.data['done'])} 篇分析 · 失败 {len(job.data['errors'])} 篇"
 

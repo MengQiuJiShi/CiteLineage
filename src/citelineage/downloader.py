@@ -428,6 +428,7 @@ class PaperDownloader:
         if progress:
             progress("正在定位 arXiv 与开放获取全文链接…")
         candidates = self._sources(seed, meta)
+        check_stop()
         mismatch = False
         target_dir = Path(dest_dir)
         target_dir.mkdir(parents=True, exist_ok=True)

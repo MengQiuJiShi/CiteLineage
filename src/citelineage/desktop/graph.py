@@ -160,6 +160,8 @@ class CitationMap(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.papers = {}
         self.edges = []
+        self.route = set()
+        self.years = {}
         self.positions: dict[str, QPointF] = {}
         self.rings: dict[str, int] = {}
         self.ring_radii: list[tuple[float, float]] = []
@@ -200,6 +202,7 @@ class CitationMap(QWidget):
         self.arrange(saved_positions=saved_positions if not self.focus else None)
 
     def arrange(self, saved_positions: dict[str, list[float] | tuple[float, float]] | None = None):
+        self.years.clear()
         self.positions.clear()
         self.rings.clear()
         self.ring_radii.clear()
@@ -241,6 +244,27 @@ class CitationMap(QWidget):
                     self.positions[key] = QPointF(float(coords[0]), float(coords[1]))
                     restored += 1
             self._normalize_scene_bounds(preserve_origin=(restored == len(self.papers)))
+        self.fit()
+
+    def timeline(self):
+        """Lay out one column per publication year, without overwriting radial coordinates."""
+        groups = {}
+        for key, paper in self.papers.items():
+            year = str(paper.year or "")
+            groups.setdefault(year if len(year) == 4 and year.isdigit() else "年份未知", []).append(key)
+        if not groups:
+            return
+        self.overview = False
+        self.ring_radii.clear()
+        self.years.clear()
+        self.scene_w = max(680, 340 * len(groups))
+        self.scene_h = max(560, 200 + 230 * max(map(len, groups.values())))
+        for col, year in enumerate(sorted(groups)):
+            x = self.scene_w * (col + 0.5) / len(groups)
+            self.years[year] = x
+            keys = sorted(groups[year], key=lambda k: self.papers[k].title)
+            for i, k in enumerate(keys):
+                self.positions[k] = QPointF(x, self.scene_h / 2 + (i - (len(keys) - 1) / 2) * 230)
         self.fit()
 
     def _compute_radial_topology(self):
@@ -737,6 +761,13 @@ class CitationMap(QWidget):
         t.translate(-self.scene_w / 2, -self.scene_h / 2)
         self.transform = t
         p.setTransform(t)
+        if self.years:
+            p.setFont(font(18, True))
+            for year, x in self.years.items():
+                p.setPen(QColor(GREEN))
+                p.drawText(QRectF(x - 100, 18, 200, 36), Qt.AlignmentFlag.AlignCenter, year)
+                p.setPen(QPen(QColor("#DCEBE6"), 1.0, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(x, 64), QPointF(x, self.scene_h - 20))
 
         center_pos = self.positions.get(self.center, next(iter(self.positions.values())))
         if not self.overview and len(self.papers) >= 3 and self.ring_radii:
@@ -813,9 +844,19 @@ class CitationMap(QWidget):
             width = 1.75 if edge.located else 1.45
 
         if edge.located and not active and any(row["claims"] for row in edge.items):
-            color = QColor("#087D68")
+            colors = {"沿用": "#087D68", "改动": "#2264A6", "对比": "#7751A3", "背景": "#758390"}
+            kinds = {c["relation"] for item in edge.items for c in item["claims"]}
+            color = QColor(next((colors[k] for k in ("改动", "沿用", "对比", "背景") if k in kinds), GREEN))
             color.setAlpha(80 if dimmed else 255)
             width = 3.0
+        if edge.review_reason:
+            color = QColor("#B96014")
+        if self.route:
+            if key in self.route:
+                width = 4.5
+                color = QColor("#00796B")
+            elif not active:
+                color.setAlpha(48)
         if self.overview and key in self.preset.bends:
             x1, y1, x2, y2 = self.preset.bends[key]
             c1, c2 = a + QPointF(x1, y1), b + QPointF(x2, y2)

@@ -71,6 +71,20 @@ class Edge:
     synthesis: list[dict] = field(default_factory=list)
     synthesis_note: str = ""
 
+    _summary_key = ""
+
+    def validate_summary(self):
+        from ..lineage import valid_findings
+
+        if not (self.synthesis or self.synthesis_note):
+            self._summary_key = ""
+            return
+        key = _evidence_key(self)
+        if (self._summary_key and key != self._summary_key) or not valid_findings(self.items, self.synthesis):
+            self.synthesis = []
+            self.synthesis_note = "原证据已变化或综合引用无效，请重新综合。"
+        self._summary_key = key
+
     # Derived on load and whenever the underlying papers change. Never discard the old evidence.
     review_reason = ""
 
@@ -81,6 +95,21 @@ class Edge:
     @property
     def located(self):
         return bool(self.items) and not self.review_reason
+
+
+def _evidence_key(edge):
+    payload = json.dumps([edge.source, edge.target, edge.items], ensure_ascii=False, sort_keys=True)
+    return sha256(payload.encode()).hexdigest()
+
+
+def _new_id(papers, base):
+    # An edited external ID or a replaced PDF must not free its original local key.
+    key = base
+    i = 1
+    while key in papers:
+        i += 1
+        key = f"{base}-{i}"
+    return key
 
 
 def review_reason(source, target, items):
@@ -173,21 +202,6 @@ def _citation_items(citing: Paper, marker) -> list[dict]:
     return items
 
 
-def _evidence_key(edge):
-    payload = json.dumps([edge.source, edge.target, edge.items], ensure_ascii=False, sort_keys=True)
-    return sha256(payload.encode()).hexdigest()
-
-
-def _new_id(papers, base):
-    # An edited external ID or a replaced PDF must not free its original local key.
-    key = base
-    i = 1
-    while key in papers:
-        i += 1
-        key = f"{base}-{i}"
-    return key
-
-
 class Library:
     def __init__(self, storage: Path):
         self.storage = Path(storage)
@@ -215,6 +229,11 @@ class Library:
             return
         self.papers = {record["id"]: Paper(**record) for record in papers}
         self.edges = [Edge(**record) for record in edges]
+        if migrating:
+            for edge in self.edges:
+                summary = data.get("syntheses", {}).get(_evidence_key(edge), {})
+                edge.synthesis = summary.get("rows", [])
+                edge.synthesis_note = summary.get("note", "")
         if len(self.papers) != len(papers) or any(
             e.source not in self.papers or e.target not in self.papers or e.source == e.target
             for e in self.edges
@@ -222,10 +241,6 @@ class Library:
             raise ValueError("文献库含重复题录或无效的引用端点。")
         self._review_edges()
         if migrating:
-            for edge in self.edges:
-                summary = data.get("syntheses", {}).get(_evidence_key(edge), {})
-                edge.synthesis = summary.get("rows", [])
-                edge.synthesis_note = summary.get("note", "")
             # Publish only a verified, closed database. Never replace another writer's database.
             with TemporaryDirectory(dir=self.storage) as temp:
                 draft = Workspace(self.storage)
@@ -241,10 +256,10 @@ class Library:
         draft._staged = not checkpoint
         return draft
 
-    def publish(self):
+    def publish(self, checkpoint=None):
         if not self._staged:
             raise ValueError("当前文献库不是待提交的工作副本。")
-        self.save()
+        self.save(checkpoint)
         self._staged = False
         return self
 
@@ -257,10 +272,13 @@ class Library:
 
     def _review_edges(self):
         for edge in self.edges:
+            edge.validate_summary()
             edge.review_reason = review_reason(self.papers[edge.source], self.papers[edge.target], edge.items)
 
-    def save(self):
-        self.revision = self.db.save(self.papers, self.edges, self.revision)
+    def save(self, checkpoint=None):
+        for edge in self.edges:
+            edge.validate_summary()
+        self.revision = self.db.save(self.papers, self.edges, self.revision, checkpoint=checkpoint)
 
     def _connect(self, imported: set[str]):
         # items 为空的虚线只来自外部题录。补入全文时允许它升级，已有原文和分析保持不变。
@@ -384,7 +402,12 @@ class Library:
             if paper.id not in imported:
                 imported.append(paper.id)
         check_stop()
-        return self._commit(papers, self.edges.copy(), imported)
+        edges = self.edges.copy()
+        for pid in imported:
+            old = self.papers.get(pid)
+            if old and old.has_fulltext and old.paragraphs != papers[pid].paragraphs:
+                edges = self._invalidate(pid, edges)
+        return self._commit(papers, edges, imported)
 
     def attach_pdf(self, paper_id: str, path: Path) -> str:
         """将下载的全文 PDF 直接绑定到指定题录节点，自动补齐正文并升级待核对的虚线引用。"""
@@ -403,6 +426,7 @@ class Library:
             papers[existing.id] = replace(
                 existing,
                 path=str(resolved),
+                ignored_sources=list(dict.fromkeys([*existing.ignored_sources, *target.ignored_sources])),
                 external_id=existing.external_id or target.external_id,
                 author=existing.author or target.author,
                 year=existing.year or target.year,
@@ -420,11 +444,11 @@ class Library:
             for edge in edges:
                 src = existing.id if edge.source == paper_id else edge.source
                 dst = existing.id if edge.target == paper_id else edge.target
-                if src == dst:
+                if src == dst or src in papers[dst].ignored_sources:
                     continue
                 pair = (src, dst)
                 prev = merged_edges.get(pair)
-                if prev is None or (not prev.items and edge.items):
+                if prev is None or (edge.analyzed, bool(edge.items)) > (prev.analyzed, bool(prev.items)):
                     merged_edges[pair] = replace(edge, source=src, target=dst)
             self._commit(papers, list(merged_edges.values()), [existing.id])
             return existing.id
@@ -602,9 +626,9 @@ class Library:
                 prev = edges[edge_index[pair]]
                 has_claims = any(row.get("claims") for row in prev.items)
                 if (
-                    not has_claims
-                    and items
+                    items
                     and (not prev.located or review_reason(papers[key], papers[seed_id], prev.items))
+                    and (not has_claims or not review_reason(papers[key], papers[seed_id], items))
                 ):
                     edges[edge_index[pair]] = Edge(key, seed_id, items)
             else:

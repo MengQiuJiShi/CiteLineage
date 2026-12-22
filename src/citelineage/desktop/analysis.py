@@ -55,15 +55,17 @@ def _locate(items, citing):
     return results
 
 
-def analyze(source, target, items, key: str, memory_dir: Path, progress: Callable[[str], None]):
+def analyze(source, target, items, key: str, memory_dir: Path, progress: Callable[[str], None], *, deep=True):
     try:
-        return _analyze(source, target, items, key, memory_dir, progress)
+        return _analyze(source, target, items, key, memory_dir, progress, deep=deep)
     except InvalidReply:
         progress("模型返回格式异常，复用已有笔记重试一次…")
-        return _analyze(source, target, items, key, memory_dir, progress)
+        return _analyze(source, target, items, key, memory_dir, progress, deep=deep)
 
 
-def _analyze(source, target, items, key: str, memory_dir: Path, progress: Callable[[str], None]):
+def _analyze(
+    source, target, items, key: str, memory_dir: Path, progress: Callable[[str], None], *, deep=True
+):
     """Return verified records in the original citation order, or raise before committing."""
     cited = _paragraphs(source, "A")
     citing = _paragraphs(target, "B")
@@ -88,10 +90,10 @@ def _analyze(source, target, items, key: str, memory_dir: Path, progress: Callab
                     "title_B": target.title,
                 }
             )
-            if not expand:
+            if deep and not expand:
                 present = {p["id"] for p in task["B"]}
                 pool = [p for p in citing if p["id"] not in present and len(p["text"]) <= 2400]
-                extra = related(pool, " ".join(p["text"] for p in batch), 5)
+                extra = related(pool, " ".join(p["text"] for p in batch if p["id"] in task["targets"]), 5)
                 if extra:
                     task["related_B"] = extra
                     task["task"] += (

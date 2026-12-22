@@ -417,6 +417,8 @@ def _parse_single_entry(index: int, number: str, square_only: bool, body: str) -
     if _STANDALONE_NOISE_RE.match(body):
         return None
     body = re.sub(r"(?<=\d{4}\.)\s+(?=\d{4,5}\b)", "", body)
+    # PDF layout sometimes inserts a space inside a version (e.g. Model X1. 5: ...).
+    body = re.sub(r"(?<=\d)\.\s+(?=\d{1,2}:\s+[A-Za-z])", ".", body)
     arxiv_match = _INLINE_ARXIV_RE.search(body)
     arxiv_id = extract_arxiv_id(arxiv_match.group(1)) if arxiv_match else ""
 

@@ -22,6 +22,17 @@ class FusionTests(unittest.TestCase):
         finally:
             account_failure.reset(token)
 
+    def test_version_in_title(self):
+        from citelineage.ref_extractor import parse_paper_references
+
+        refs = parse_paper_references(
+            [
+                "[11] Research Team, Ana Li, et al. Model k1. 5: Learning compact representations. arXiv preprint arXiv:2501.12345, 2025."
+            ],
+            [],
+        )
+        self.assertEqual(refs[0].title, "Model k1.5: Learning compact representations")
+
     def test_author_list(self):
         p = {"section": "Author Contributions"}
         self.assertFalse(mentions_paper("Jane Fox1, John Doe[2],[4]", ("4", True), p))

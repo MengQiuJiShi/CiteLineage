@@ -60,7 +60,7 @@ def configure(parent, defaults):
     form = QFormLayout()
     layout.addLayout(form)
     mode = QComboBox()
-    mode.addItems(["智能精选", "手动选择", "全部加入"])
+    mode.addItems(["智能精选", "手动选择", "全部加入", "分析优先"])
     mode.setCurrentText(opts.mode)
     form.addRow("筛选方式", mode)
     count = QSpinBox()
@@ -77,7 +77,7 @@ def configure(parent, defaults):
     form.addRow("优先关注", row)
     flags = {}
     for field, label in [
-        ("download", "自动获取全文（智能精选会先核验全部匹配项）"),
+        ("download", "自动获取所选论文全文"),
         ("ai", "使用 DeepSeek 校准条目和辅助精选（可能收费）"),
         ("confirm", "加入地图前确认选择"),
         ("prefer_pdf", "有 PDF 下载渠道的论文排在前面"),
@@ -87,11 +87,15 @@ def configure(parent, defaults):
         layout.addWidget(c)
         flags[field] = c
     note = QLabel(
-        "此操作会联网匹配题录。若未读到参考文献，将尝试下载主论文。\n开启 AI 后会提交文末条目、论文开头、引用片段和候选正文节选或摘要。"
+        "分析优先会按排名获取全文，失败时自动递补，未入选项保留在候选池。\n此操作会联网匹配题录。若未读到参考文献，将尝试下载主论文。\n开启 AI 后会提交文末条目、论文开头、引用片段和候选摘要。"
     )
     note.setStyleSheet("color:#556d67;background:#eff7f4;padding:10px;border-radius:6px")
 
     def change_mode():
+        priority = mode.currentText() == "分析优先"
+        flags["download"].setEnabled(not priority)
+        if priority:
+            flags["download"].setChecked(True)
         count.setEnabled(mode.currentIndex() != 2)
         flags["confirm"].setEnabled(mode.currentIndex() != 1)
 
@@ -220,8 +224,6 @@ class ReferencePicker(QDialog):
                 if r.alternatives or r.external_id.startswith("ref:")
                 else ("PDF 候选" if r.can_download_pdf else ("有摘要" if r.overview else "待获取"))
             )
-            if r.reason.startswith("已获取正文"):
-                status = "已获取正文"
             for j, v in enumerate(
                 ["", r.number or r.marker_label, r.title, len(r.items), round(r.heuristic_score, 1), status]
             ):

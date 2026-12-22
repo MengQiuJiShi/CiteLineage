@@ -1,9 +1,29 @@
 """Explore incoming contributions and inspect the evidence behind each step."""
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QListWidget, QScrollArea, QVBoxLayout, QWidget
+from pathlib import Path
 
-from ..lineage import METHODS, QUESTIONS, common_paragraphs, evidence_item, findings, routes
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QListWidget,
+    QMessageBox,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..lineage import (
+    METHODS,
+    QUESTIONS,
+    common_paragraphs,
+    evidence_item,
+    findings,
+    route_report,
+    routes,
+    shared_objects,
+)
 from .graph import relation
 from .style import GRAY, GREEN, button, label, line
 
@@ -16,6 +36,7 @@ class LineageDialog(QDialog):
         self.resize(min(1040, int(area.width() * 0.94)), min(740, int(area.height() * 0.9)))
         self.papers = papers
         self.selected = None
+        self.route = set()
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 20, 22, 18)
         root.addWidget(label("技术脉络   /   " + papers[target].title, 19, True, wrap=True))
@@ -40,7 +61,9 @@ class LineageDialog(QDialog):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         split.addWidget(self.scroll, 1)
-        eligible = [e for e in edges if papers[e.source].has_fulltext and papers[e.target].has_fulltext]
+        eligible = [
+            e for e in edges if e.located and papers[e.source].has_fulltext and papers[e.target].has_fulltext
+        ]
         self.chains = routes(eligible, target)
         for path in self.chains:
             self.menu.addItem(
@@ -63,9 +86,26 @@ class LineageDialog(QDialog):
             self.scroll.setWidget(
                 label("当前地图没有这篇论文的参考文献。请先在论文详情中查找或导入。", wrap=True)
             )
+        controls = QHBoxLayout()
+        root.addLayout(controls)
+        export = button("导出当前路线与原文依据", style="outline")
+        export.setEnabled(bool(self.chains))
+        export.clicked.connect(self.export_report)
+        controls.addWidget(export)
+        controls.addStretch()
         close = button("关闭", style="outline")
         close.clicked.connect(self.reject)
-        root.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        controls.addWidget(close)
+
+    def export_report(self):
+        name, _ = QFileDialog.getSaveFileName(self, "保存证据报告", "CiteLineage.txt", "文本文件 (*.txt)")
+        if name:
+            try:
+                Path(name).write_text(
+                    route_report(self.papers, self.chains[self.menu.currentRow()]), encoding="utf-8-sig"
+                )
+            except OSError as exc:
+                QMessageBox.warning(self, "保存失败", str(exc))
 
     def display(self, index):
         if index < 0:
@@ -77,7 +117,26 @@ class LineageDialog(QDialog):
         add = layout.addWidget
         path = self.chains[index]
         if len(path) > 1:
-            add(label("方法演进概览", 17, True, GREEN))
+            add(label("方法演进候选 · 逐步核对技术对象", 17, True, GREEN))
+            common = shared_objects(path)
+            if common:
+                add(
+                    label(
+                        "各步共同技术名称 · " + "、".join(sorted(common)) + "。仍需核实实际传承。",
+                        14,
+                        True,
+                        GREEN,
+                        True,
+                    )
+                )
+            highlight = button("在地图上突出显示此路线", style="outline")
+
+            def show_path():
+                self.route = {(e.source, e.target) for e in path}
+                self.accept()
+
+            highlight.clicked.connect(show_path)
+            add(highlight)
             for n, step in enumerate(path, 1):
                 changes = [r for r in findings(step) if r["kind"] in METHODS]
                 main = min(changes, key=lambda r: r["kind"] != "改动")
@@ -118,7 +177,9 @@ class LineageDialog(QDialog):
             )
             add(label(f"A   {a.title}\n↓\nB   {b.title}", 17, True, wrap=True))
             rows = findings(edge) if a.has_fulltext and b.has_fulltext else []
-            if edge.synthesis_note:
+            if edge.review_reason:
+                add(label(edge.review_reason, 14, color=GRAY, wrap=True))
+            elif edge.synthesis_note:
                 add(label(edge.synthesis_note, 14, color=GRAY, wrap=True))
             if rows:
                 count = sum(bool(item.get("claims")) for item in edge.items)
@@ -129,6 +190,8 @@ class LineageDialog(QDialog):
                     add(line())
                     status = "推断" if row["inferred"] else "明确陈述"
                     add(label(QUESTIONS[row["kind"]] + "   ·   " + status, 15, True, GREEN))
+                    if row.get("technical_object"):
+                        add(label("技术对象 · " + row["technical_object"], 14, color=GREEN, wrap=True))
                     add(label(row["text"], 16, wrap=True))
                     for limit in dict.fromkeys(c.get("limit") for c in item["claims"] if c.get("limit")):
                         add(label("证据限制   " + limit, 14, color=GRAY, wrap=True))
